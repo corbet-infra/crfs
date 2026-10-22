@@ -36,7 +36,8 @@ rustfs_cluster_data_path: "/home/{{ ansible_user }}/cold/data/rustfs"
 # Or give the endpoint URLs yourself, e.g. https://203.0.113.10:9000/home/user/cold/data/rustfs
 rustfs_server_cluster_nodes: >-
   {{ (groups[rustfs_cluster_group] | map('extract', hostvars, 'ansible_host')
-      | map('regex_replace', '^(.*)$', rustfs_cluster_scheme ~ '://\\1:' ~ rustfs_server_port ~ rustfs_cluster_data_path) | list)
+      | map('regex_replace', '^', rustfs_cluster_scheme ~ '://')
+      | map('regex_replace', '$', ':' ~ rustfs_server_port ~ rustfs_cluster_data_path) | list)
      if rustfs_cluster_group | length > 0 else [] }}
 # 10 drives, EC:2 => 8 data + 2 parity shards. EC needs at least 4 drives; set "" for a single node.
 rustfs_storage_class_standard: "EC:2"

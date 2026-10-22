@@ -62,6 +62,7 @@
     src: "rustfs-{{ rustfs_version }}"
     dest: "{{ rustfs_bin_dir }}/rustfs"
     state: link
+    force: "{{ ansible_check_mode }}"
   register: rustfs_link
 
 - name: Release archive removed
