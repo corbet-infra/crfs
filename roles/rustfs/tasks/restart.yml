@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+---
+- name: RustFS restarted
+  ansible.builtin.systemd_service:
+    name: rustfs.service
+    enabled: true
+    state: restarted
+    scope: user
+  environment:
+    XDG_RUNTIME_DIR: "/run/user/{{ ansible_facts['user_uid'] }}"

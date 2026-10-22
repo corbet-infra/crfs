@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+---
+# RustFS cluster: install and configure everywhere, start all nodes together, roll restarts one at a time.
+# ansible-playbook corbet.crfs.cluster --check --diff        (dry run)
+# ansible-playbook corbet.crfs.cluster [-e target=<group>]
+- name: Install and configure RustFS and the quota watch on every node (no service start)
+  hosts: "{{ target | default('cluster') }}"
+  gather_facts: false
+  roles:
+    - role: corbet.crfs.quotawatch
+    - role: corbet.crfs.rustfs
+  post_tasks:
+    - name: Was the service running before this run
+      ansible.builtin.command:
+        argv: [systemctl, --user, is-active, rustfs.service]
+      environment:
+        XDG_RUNTIME_DIR: "/run/user/{{ ansible_facts['user_uid'] }}"
+      register: rustfs_active_probe
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Remember
+      ansible.builtin.set_fact:
+        rustfs_was_active: "{{ rustfs_active_probe.stdout | trim == 'active' }}"
+
+- name: First bring-up - start every node that is not running, all together
+  hosts: "{{ target | default('cluster') }}"
+  gather_facts: false
+  strategy: free
+  tasks:
+    - name: Start
+      ansible.builtin.include_role:
+        name: corbet.crfs.rustfs
+        tasks_from: start.yml
+      when: not rustfs_was_active and not ansible_check_mode
+
+- name: Rolling restart - nodes that were running and whose configuration changed, one at a time
+  hosts: "{{ target | default('cluster') }}"
+  gather_facts: false
+  serial: 1
+  tasks:
+    - name: Restart and wait
+      when: rustfs_was_active and rustfs_config_changed and not ansible_check_mode
+      block:
+        - ansible.builtin.include_role:
+            name: corbet.crfs.rustfs
+            tasks_from: restart.yml
+        - ansible.builtin.include_role:
+            name: corbet.crfs.rustfs
+            tasks_from: ready.yml
+        - ansible.builtin.include_role:
+            name: corbet.crfs.rustfs
+            tasks_from: drain.yml
+
+- name: Every node answers ready
+  hosts: "{{ target | default('cluster') }}"
+  gather_facts: false
+  tasks:
+    - name: Ready
+      ansible.builtin.include_role:
+        name: corbet.crfs.rustfs
+        tasks_from: ready.yml
+      when: not ansible_check_mode

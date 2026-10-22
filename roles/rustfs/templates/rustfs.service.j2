@@ -1,0 +1,22 @@
+{# SPDX-License-Identifier: LGPL-3.0-or-later #}
+[Unit]
+Description=RustFS S3 node ({{ inventory_hostname }})
+
+[Service]
+Type=notify
+NotifyAccess=main
+EnvironmentFile={{ rustfs_server_envfile }}
+ExecStart={{ rustfs_bin_dir }}/rustfs/{{ rustfs_member }}
+Restart=always
+RestartSec=10
+TimeoutStopSec=30
+LimitNOFILE=65536
+UMask=0077
+# cgroup v1 on the host: MemoryHigh/MemoryMax of a user unit are not enforced. The account as a whole is capped
+# (about 1250 MiB including page cache); under pressure the kernel may kill any process of the account, so the
+# S3 node is the preferred victim before the quota watch.
+OOMScoreAdjust=300
+Nice=5
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,103 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+---
+# Installs and configures RustFS on one box. It does NOT start or restart the service: the order of a cluster
+# bring-up (all nodes together) and of a change (one node at a time, wait for ready) belongs to the playbook,
+# see start.yml, restart.yml and ready.yml. The variable rustfs_config_changed says whether a restart is due.
+- name: Learn the account (user directory, uid)
+  ansible.builtin.setup:
+    gather_subset: [min]
+    filter: ansible_user_*
+  when: ansible_facts['user_dir'] is not defined
+
+- name: Required settings
+  ansible.builtin.assert:
+    that:
+      - rustfs_creds_sops | length > 0
+      - not rustfs_enable_tls or rustfs_ca_cert_file | length > 0
+    fail_msg: "rustfs_creds_sops (and rustfs_ca_cert_file with TLS) must be set, see the role README"
+    quiet: true
+
+- name: Directories (private)
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0700"
+  loop: "{{ ['%s' % rustfs_base_dir, rustfs_bin_dir, rustfs_etc_dir, rustfs_tls_dir, rustfs_base_dir ~ '/dl', ansible_facts['user_dir'] ~ '/.config/systemd/user'] + rustfs_server_datadirs }}"
+
+- name: Binary present
+  ansible.builtin.stat:
+    path: "{{ rustfs_bin_dir }}/rustfs-{{ rustfs_version }}/{{ rustfs_member }}"
+  register: rustfs_bin_stat
+
+- name: Download the pinned release (sha256 checked by the module)
+  ansible.builtin.get_url:
+    url: "{{ rustfs_download_url }}"
+    dest: "{{ rustfs_base_dir }}/dl/rustfs-{{ rustfs_version }}.zip"
+    checksum: "sha256:{{ rustfs_sha256 }}"
+    mode: "0600"
+  register: rustfs_dl
+  until: rustfs_dl is succeeded
+  retries: 3
+  delay: 3
+  when: not rustfs_bin_stat.stat.exists
+
+- name: Directory of the release (before unpack)
+  ansible.builtin.file:
+    path: "{{ rustfs_bin_dir }}/rustfs-{{ rustfs_version }}"
+    state: directory
+    mode: "0700"
+
+- name: Unpack
+  ansible.builtin.unarchive:
+    src: "{{ rustfs_base_dir }}/dl/rustfs-{{ rustfs_version }}.zip"
+    dest: "{{ rustfs_bin_dir }}/rustfs-{{ rustfs_version }}"
+    remote_src: true
+    creates: "{{ rustfs_bin_dir }}/rustfs-{{ rustfs_version }}/{{ rustfs_member }}"
+    mode: "0750"
+  when: not rustfs_bin_stat.stat.exists and not ansible_check_mode
+  register: rustfs_unpack
+
+- name: Current release is the one the unit runs
+  ansible.builtin.file:
+    src: "rustfs-{{ rustfs_version }}"
+    dest: "{{ rustfs_bin_dir }}/rustfs"
+    state: link
+  register: rustfs_link
+
+- name: Release archive removed
+  ansible.builtin.file:
+    path: "{{ rustfs_base_dir }}/dl/rustfs-{{ rustfs_version }}.zip"
+    state: absent
+
+- name: TLS from the cluster CA
+  ansible.builtin.include_tasks: tls.yml
+  when: rustfs_enable_tls
+
+- name: Environment file (credentials, 0600)
+  ansible.builtin.template:
+    src: rustfs.env.j2
+    dest: "{{ rustfs_server_envfile }}"
+    mode: "0600"
+  no_log: true
+  register: rustfs_env
+
+- name: Unit file
+  ansible.builtin.template:
+    src: rustfs.service.j2
+    dest: "{{ ansible_facts['user_dir'] }}/.config/systemd/user/rustfs.service"
+    mode: "0640"
+  register: rustfs_unit
+
+- name: Reload the user manager
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+    scope: user
+  environment:
+    XDG_RUNTIME_DIR: "/run/user/{{ ansible_facts['user_uid'] }}"
+  when: rustfs_unit is changed
+
+- name: A restart is due when binary, TLS material, environment or unit changed
+  ansible.builtin.set_fact:
+    rustfs_config_changed: >-
+      {{ rustfs_unit is changed or rustfs_env is changed or rustfs_link is changed
+         or (rustfs_unpack is defined and rustfs_unpack is changed) or (rustfs_tls_changed | default(false)) }}

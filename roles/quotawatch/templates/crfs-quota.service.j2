@@ -1,0 +1,14 @@
+{# SPDX-License-Identifier: LGPL-3.0-or-later #}
+[Unit]
+Description=Quota watch of account {{ quotawatch_box_name }}: used/limit of disk, files and RAM into ~/cold/status/quota.json
+
+[Service]
+Type=oneshot
+Environment=BOX_NAME={{ quotawatch_box_name }}
+Environment=CRFS_UNITS={{ quotawatch_units_watched | join(',') }}
+{% if quotawatch_push %}
+Environment=S3_ENV_FILE=%h/cold/etc/s3-ops.env
+{% endif %}
+ExecStart=/usr/bin/python3 -I %h/cold/bin/crfs-agent quota{{ ' --push' if quotawatch_push else '' }}
+Nice=10
+UMask=0077

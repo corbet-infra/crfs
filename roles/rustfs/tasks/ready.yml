@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+---
+# Ready means the object layer answers (the process listens earlier). Checked from the controller over TLS with
+# the cluster CA, which also proves the leaf and the S3 port are reachable from outside the box.
+- name: Wait for {{ rustfs_health_path }}
+  ansible.builtin.uri:
+    url: "https://{{ ansible_host }}:{{ rustfs_server_port }}{{ rustfs_health_path }}"
+    ca_path: "{{ rustfs_ca_cert_file }}"
+    status_code: 200
+    timeout: 8
+  delegate_to: localhost
+  become: false
+  register: rustfs_ready
+  until: rustfs_ready.status | default(0) == 200
+  retries: "{{ rustfs_ready_retries }}"
+  delay: "{{ rustfs_ready_delay }}"
+  check_mode: false

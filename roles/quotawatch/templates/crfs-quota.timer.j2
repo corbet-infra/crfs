@@ -1,0 +1,11 @@
+{# SPDX-License-Identifier: LGPL-3.0-or-later #}
+[Unit]
+Description=Quota watch of account {{ quotawatch_box_name }} every {{ quotawatch_interval }}
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec={{ quotawatch_interval }}
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

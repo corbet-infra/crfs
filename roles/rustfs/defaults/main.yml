@@ -1,0 +1,79 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+---
+# RustFS as a rootless systemd --user unit. The variable names follow ricsanfre/ansible-role-minio
+# (MIT, https://github.com/ricsanfre/ansible-role-minio) where a counterpart exists: *_server_port,
+# *_server_datadirs, *_server_cluster_nodes, *_enable_tls, *_root_user, *_root_password, *_server_env_extra,
+# *_site_region. Everything root-only of that role (users, /etc, /usr/local/bin, system unit, become, mc via pip)
+# is gone: paths live under ~/cold, the unit under ~/.config/systemd/user.
+
+# ---- release (pinned, checksummed; musl x86_64 static build)
+rustfs_version: "1.0.3"
+rustfs_download_url: "https://github.com/rustfs/rustfs/releases/download/{{ rustfs_version }}/rustfs-linux-x86_64-musl-v{{ rustfs_version }}.zip"
+rustfs_sha256: "29a083f156fe1a246f0336afe16ff77fffe587628e97339448d8f4fba38dba54"
+rustfs_member: rustfs
+
+# ---- layout (all under the account's home)
+rustfs_base_dir: "{{ ansible_facts['user_dir'] }}/cold"
+rustfs_bin_dir: "{{ rustfs_base_dir }}/bin"
+rustfs_etc_dir: "{{ rustfs_base_dir }}/etc"
+rustfs_tls_dir: "{{ rustfs_base_dir }}/tls"          # key.pem, cert.pem, ca.pem (shared with other services of the box)
+rustfs_tls_path: "{{ rustfs_base_dir }}/tls-rustfs"  # what RUSTFS_TLS_PATH points at: rustfs_cert.pem, rustfs_key.pem, ca.crt
+rustfs_server_datadirs:
+  - "{{ rustfs_base_dir }}/data/rustfs"
+rustfs_server_envfile: "{{ rustfs_etc_dir }}/rustfs.env"
+
+# ---- server
+rustfs_server_port: 9000
+rustfs_server_addr: ""                 # all interfaces; the S3 port is the assigned one of the account
+rustfs_site_region: ""
+rustfs_console_enable: false           # console off: no second listener
+# Distributed mode: name an inventory group and every member becomes a node (one drive each, same endpoint list
+# on all of them, in inventory order). Empty = a single node on rustfs_server_datadirs.
+rustfs_cluster_group: ""
+rustfs_cluster_scheme: "{{ 'https' if rustfs_enable_tls else 'http' }}"
+# Path of the data directory on every node (the same on all), used in the endpoint URLs.
+rustfs_cluster_data_path: "/home/{{ ansible_user }}/cold/data/rustfs"
+# Or give the endpoint URLs yourself, e.g. https://203.0.113.10:9000/home/user/cold/data/rustfs
+rustfs_server_cluster_nodes: >-
+  {{ (groups[rustfs_cluster_group] | map('extract', hostvars, 'ansible_host')
+      | map('regex_replace', '^(.*)$', rustfs_cluster_scheme ~ '://\\1:' ~ rustfs_server_port ~ rustfs_cluster_data_path) | list)
+     if rustfs_cluster_group | length > 0 else [] }}
+# 10 drives, EC:2 => 8 data + 2 parity shards. EC needs at least 4 drives; set "" for a single node.
+rustfs_storage_class_standard: "EC:2"
+rustfs_server_env_extra: ""            # raw KEY=VALUE lines appended to the env file
+
+# ---- settings for a small, shared, rootless node (see the README for the reasons)
+# Pin the width of the erasure set explicitly at first start (it cannot be changed for an initialised pool).
+rustfs_erasure_set_drive_count: "{{ rustfs_server_cluster_nodes | length if rustfs_server_cluster_nodes | length > 0 else '' }}"
+# RustFS reads the cgroup limits at the ROOT cgroup path and would size itself for the host: tell it the account's limits.
+rustfs_override_cpu_cores: 2
+rustfs_override_memory_bytes: 1310720000     # 1250 MiB, the account cap (page cache included)
+rustfs_tls_reload: true                      # renewed certificates are picked up without a restart
+rustfs_drive_timeout_profile: high_latency   # a shared HDD can exceed the 5 s default liveness budgets
+rustfs_scanner_speed: slow
+rustfs_check_update: false                   # no phone-home at start
+rustfs_log_level: warn
+rustfs_log_max_total_bytes: 268435456        # default 2 GiB would count against the disk quota
+rustfs_object_data_cache: false              # in-memory body cache: costs RAM, never helps 4 MiB blocks
+# Optional separate internode RPC secret (same on all nodes); name of a key in rustfs_creds_sops, empty = derive from root keys
+rustfs_rpc_secret_sops_key: ""
+
+# ---- credentials (root user of the cluster); read from sops at run time, never in a variable file
+# Absolute path of a sops file with the keys rustfs_access_key and rustfs_secret_key (required).
+rustfs_creds_sops: ""
+rustfs_root_user: "{{ lookup('corbet.crfs.sops', rustfs_creds_sops, 'rustfs_access_key') }}"
+rustfs_root_password: "{{ lookup('corbet.crfs.sops', rustfs_creds_sops, 'rustfs_secret_key') }}"
+
+# ---- TLS from the cluster CA (CA certificate public, CA key in sops, signing happens on the controller)
+rustfs_enable_tls: true
+rustfs_ca_cert_file: ""                # path of the CA certificate on the controller (required with TLS)
+rustfs_ca_key_sops_file: "{{ rustfs_creds_sops }}"
+rustfs_ca_key_sops_key: ca_key
+rustfs_leaf_days: 825
+rustfs_tls_names: ["{{ crfs_label | default(inventory_hostname) }}", localhost]
+rustfs_tls_ips: ["{{ ansible_host }}", "127.0.0.1"]
+
+# ---- health / waits
+rustfs_health_path: /minio/health/ready    # /health answers 200 before the object layer is ready
+rustfs_ready_retries: 60
+rustfs_ready_delay: 5

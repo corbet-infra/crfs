@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+---
+# Quota watch of one account: used/limit of disk, files and RAM into ~/cold/status/quota.json every 5 minutes, and
+# (when the account's own S3 endpoint is up) a copy as ops/<name>/quota.json in the bucket crfs-ops.
+quotawatch_interval: 5min
+quotawatch_push: true
+# The S3 port the push talks to on 127.0.0.1 (the RustFS node of this account).
+quotawatch_s3_port: "{{ rustfs_server_port | default(9000) }}"
+# sops file with the shared S3 credentials (keys rustfs_access_key, rustfs_secret_key); required when pushing
+quotawatch_creds_sops: "{{ rustfs_creds_sops | default('') }}"
+quotawatch_box_name: "{{ inventory_hostname }}"
+# user units whose state the watch reports
+quotawatch_units_watched: [rustfs.service]

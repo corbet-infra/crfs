@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+---
+# Create a bucket and set a HARD quota on it (RustFS cannot see the provider's disk quota).
+#   ansible-playbook corbet.crfs.bucket -e check_group=cluster -e bucket=data -e quota_bytes=6400000000000
+# A fresh quota'd bucket answers 503 "authoritative bucket usage is not available yet" for about a minute; set it
+# up before clients connect.
+- name: Bucket and quota
+  hosts: localhost
+  gather_facts: false
+  vars:
+    check_group: cluster
+  tasks:
+    - name: Private scratch
+      ansible.builtin.tempfile:
+        state: directory
+        path: /dev/shm
+        prefix: crfs-bucket.
+      register: scratch
+
+    - name: Run
+      block:
+        - name: Credentials file
+          ansible.builtin.copy:
+            content: |
+              S3_ACCESS_KEY={{ lookup('corbet.crfs.sops', hostvars[groups[check_group][0]].rustfs_creds_sops, 'rustfs_access_key') }}
+              S3_SECRET_KEY={{ lookup('corbet.crfs.sops', hostvars[groups[check_group][0]].rustfs_creds_sops, 'rustfs_secret_key') }}
+            dest: "{{ scratch.path }}/env"
+            mode: "0600"
+          no_log: true
+
+        - name: Create and limit
+          ansible.builtin.command:
+            argv: >-
+              {{ ['python3', '-I', playbook_dir ~ '/../scripts/bucket.py', '--ca', hostvars[groups[check_group][0]].rustfs_ca_cert_file,
+                  '--env-file', scratch.path ~ '/env', '--endpoint',
+                  'https://' ~ hostvars[groups[check_group][0]].ansible_host ~ ':' ~ hostvars[groups[check_group][0]].rustfs_server_port,
+                  '--bucket', bucket]
+                 + (['--quota-bytes', quota_bytes | string] if quota_bytes is defined else ['--show']) }}
+          register: out
+          changed_when: false
+        - ansible.builtin.debug:
+            msg: "{{ out.stdout_lines }}"
+      always:
+        - name: Scratch gone
+          ansible.builtin.command:
+            argv: [shred, -u, "{{ scratch.path }}/env"]
+          failed_when: false
+          changed_when: false
+        - ansible.builtin.file:
+            path: "{{ scratch.path }}"
+            state: absent

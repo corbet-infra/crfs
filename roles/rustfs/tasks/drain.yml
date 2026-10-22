@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+---
+# Rolling-restart rule of RustFS (1.0.3 has no server-side gate): after a node is ready again, wait until NO node of the
+# cluster lists unavailable drives any more before the next node is touched.
+- name: Every node reports all drives available
+  ansible.builtin.uri:
+    url: "https://{{ hostvars[item].ansible_host }}:{{ rustfs_server_port }}{{ rustfs_health_path }}"
+    ca_path: "{{ rustfs_ca_cert_file }}"
+    status_code: [200, 503]
+    return_content: true
+    timeout: 8
+  delegate_to: localhost
+  become: false
+  loop: "{{ groups[rustfs_cluster_group] }}"
+  register: rustfs_drain
+  until: >-
+    rustfs_drain.status | default(0) == 200 and
+    (((rustfs_drain.json | default({})).details | default({})).storage | default({})).unavailableDrives | default([]) | length == 0
+  retries: "{{ rustfs_ready_retries }}"
+  delay: "{{ rustfs_ready_delay }}"
+  check_mode: false
+  when: rustfs_cluster_group | length > 0

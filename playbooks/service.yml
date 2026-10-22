@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+---
+# One-off control of the RustFS unit: -e target=<host|group> -e action=start|stop|restart
+# stop never touches anything else; start/restart wait for ready afterwards.
+- name: RustFS service
+  hosts: "{{ target | mandatory }}"
+  gather_facts: false
+  serial: "{{ service_serial | default(1) }}"
+  tasks:
+    - name: Learn the account
+      ansible.builtin.setup:
+        gather_subset: [min]
+        filter: ansible_user_*
+    - name: Action
+      ansible.builtin.systemd_service:
+        name: rustfs.service
+        enabled: "{{ action != 'stop' }}"
+        state: "{{ {'start': 'started', 'stop': 'stopped', 'restart': 'restarted'}[action] }}"
+        scope: user
+      environment:
+        XDG_RUNTIME_DIR: "/run/user/{{ ansible_facts['user_uid'] }}"
+    - name: Wait for ready
+      ansible.builtin.include_role:
+        name: corbet.crfs.rustfs
+        tasks_from: ready.yml
+      when: action != 'stop'

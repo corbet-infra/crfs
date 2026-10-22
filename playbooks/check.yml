@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+---
+# Functional check from the controller (light: 100 x 4 MiB by default, about 800 MB of traffic in total).
+#   ansible-playbook corbet.crfs.check -e check_group=cluster
+#   ansible-playbook corbet.crfs.check -e check_group=playground -e check_objects=10 -e check_size=1048576
+# Credentials come from sops into a /dev/shm file that is shredded afterwards.
+- name: S3 check
+  hosts: localhost
+  gather_facts: false
+  vars:
+    check_group: cluster
+    check_objects: 100
+    check_size: 4194304
+    check_expect_drives: 0
+    check_expect_parity: 0
+  tasks:
+    - name: Private scratch
+      ansible.builtin.tempfile:
+        state: directory
+        path: /dev/shm
+        prefix: s3check.
+      register: scratch
+
+    - name: Run
+      block:
+        - name: Credentials file
+          ansible.builtin.copy:
+            content: |
+              S3_ACCESS_KEY={{ lookup('corbet.crfs.sops', hostvars[groups[check_group][0]].rustfs_creds_sops, 'rustfs_access_key') }}
+              S3_SECRET_KEY={{ lookup('corbet.crfs.sops', hostvars[groups[check_group][0]].rustfs_creds_sops, 'rustfs_secret_key') }}
+            dest: "{{ scratch.path }}/env"
+            mode: "0600"
+          no_log: true
+
+        - name: Check
+          ansible.builtin.command:
+            argv: >-
+              {{ ['python3', '-I', (playbook_dir ~ '/../scripts/s3check.py'), '--ca', hostvars[groups[check_group][0]].rustfs_ca_cert_file, '--env-file', scratch.path ~ '/env',
+                  '--objects', check_objects | string, '--size', check_size | string,
+                  '--expect-drives', check_expect_drives | string, '--expect-parity', check_expect_parity | string]
+                 + (groups[check_group] | map('extract', hostvars, 'ansible_host') | map('regex_replace', '^(.*)$', '--endpoint=https://\1:' ~ hostvars[groups[check_group][0]].rustfs_server_port) | list) }}
+          register: s3check
+          changed_when: false
+          failed_when: "'S3CHECK-OK' not in s3check.stdout"
+
+        - name: Result
+          ansible.builtin.debug:
+            msg: "{{ s3check.stdout_lines }}"
+      always:
+        - name: Scratch gone
+          ansible.builtin.command:
+            argv: [shred, -u, "{{ scratch.path }}/env"]
+          failed_when: false
+          changed_when: false
+        - ansible.builtin.file:
+            path: "{{ scratch.path }}"
+            state: absent
