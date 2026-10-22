@@ -22,7 +22,7 @@
     path: "{{ item }}"
     state: directory
     mode: "0700"
-  loop: "{{ ['%s' % rustfs_base_dir, rustfs_bin_dir, rustfs_etc_dir, rustfs_tls_dir, rustfs_base_dir ~ '/dl', ansible_facts['user_dir'] ~ '/.config/systemd/user'] + rustfs_server_datadirs }}"
+  loop: "{{ ['%s' % rustfs_base_dir, rustfs_bin_dir, rustfs_etc_dir, rustfs_tls_dir, rustfs_log_dir, rustfs_base_dir ~ '/dl', ansible_facts['user_dir'] ~ '/.config/systemd/user'] + rustfs_server_datadirs }}"
 
 - name: Binary present
   ansible.builtin.stat:

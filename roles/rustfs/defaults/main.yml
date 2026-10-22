@@ -20,6 +20,10 @@ rustfs_tls_dir: "{{ rustfs_base_dir }}/tls"          # key.pem, cert.pem, ca.pem
 rustfs_tls_path: "{{ rustfs_base_dir }}/tls-rustfs"  # what RUSTFS_TLS_PATH points at: rustfs_cert.pem, rustfs_key.pem, ca.crt
 rustfs_server_datadirs:
   - "{{ rustfs_base_dir }}/data/rustfs"
+rustfs_log_dir: "{{ rustfs_base_dir }}/log"
+# stdout/stderr of the unit (the user journal is not readable for the account); the quota watch trims it
+rustfs_log_file: "{{ rustfs_log_dir }}/rustfs.log"
+rustfs_start_timeout: 600
 rustfs_server_envfile: "{{ rustfs_etc_dir }}/rustfs.env"
 
 # ---- server

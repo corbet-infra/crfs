@@ -1,11 +1,18 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 ---
-# Enable and start; used for the first bring-up where all nodes must come up together.
-- name: RustFS enabled and started
+# Enable and start WITHOUT waiting: a distributed node reports READY only once it has quorum with its peers, so a
+# blocking start of the first nodes would wait for nodes that are not started yet. ready.yml waits afterwards.
+- name: RustFS enabled
   ansible.builtin.systemd_service:
     name: rustfs.service
     enabled: true
-    state: started
     scope: user
   environment:
     XDG_RUNTIME_DIR: "/run/user/{{ ansible_facts['user_uid'] }}"
+
+- name: RustFS start requested (no wait)
+  ansible.builtin.command:
+    argv: [systemctl, --user, start, --no-block, rustfs.service]
+  environment:
+    XDG_RUNTIME_DIR: "/run/user/{{ ansible_facts['user_uid'] }}"
+  changed_when: true

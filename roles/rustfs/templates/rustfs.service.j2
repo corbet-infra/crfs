@@ -10,6 +10,12 @@ ExecStart={{ rustfs_bin_dir }}/rustfs/{{ rustfs_member }}
 Restart=always
 RestartSec=10
 TimeoutStopSec=30
+# READY is only sent when the node has formed quorum with its peers; a first bring-up needs the others to be started too.
+TimeoutStartSec={{ rustfs_start_timeout }}
+{% if rustfs_log_file %}
+StandardOutput=append:{{ rustfs_log_file }}
+StandardError=inherit
+{% endif %}
 LimitNOFILE=65536
 UMask=0077
 # cgroup v1 on the host: MemoryHigh/MemoryMax of a user unit are not enforced. The account as a whole is capped
