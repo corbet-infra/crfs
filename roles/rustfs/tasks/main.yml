@@ -82,6 +82,14 @@
   no_log: true
   register: rustfs_env
 
+- name: Pinned checksum of the tmpfs copy (verified by the unit at every start)
+  ansible.builtin.copy:
+    content: "{{ rustfs_binary_sha256 }}  {{ rustfs_ram_dir }}/{{ rustfs_member }}\n"
+    dest: "{{ rustfs_etc_dir }}/{{ rustfs_member }}.sha256"
+    mode: "0600"
+  register: rustfs_sha_file
+  when: rustfs_binary_in_ram
+
 - name: Unit file
   ansible.builtin.template:
     src: rustfs.service.j2
@@ -100,5 +108,5 @@
 - name: A restart is due when binary, TLS material, environment or unit changed
   ansible.builtin.set_fact:
     rustfs_config_changed: >-
-      {{ rustfs_unit is changed or rustfs_env is changed or rustfs_link is changed
+      {{ rustfs_unit is changed or rustfs_env is changed or (rustfs_sha_file is defined and rustfs_sha_file is changed) or rustfs_link is changed
          or (rustfs_unpack is defined and rustfs_unpack is changed) or (rustfs_tls_changed | default(false)) }}

@@ -9,6 +9,7 @@ EnvironmentFile={{ rustfs_server_envfile }}
 {% if rustfs_binary_in_ram %}
 # The binary runs from the account's private tmpfs (see rustfs_binary_in_ram); install replaces the file, so a stale copy is never kept.
 ExecStartPre=/usr/bin/install -D -m 0700 {{ rustfs_bin_dir }}/rustfs/{{ rustfs_member }} {{ rustfs_ram_dir }}/{{ rustfs_member }}
+ExecStartPre=/usr/bin/sha256sum --quiet -c {{ rustfs_etc_dir }}/{{ rustfs_member }}.sha256
 ExecStart={{ rustfs_ram_dir }}/{{ rustfs_member }}
 {% else %}
 ExecStart={{ rustfs_bin_dir }}/rustfs/{{ rustfs_member }}

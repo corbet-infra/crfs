@@ -31,6 +31,10 @@ rustfs_start_timeout: 600
 # and handshakes of 3-13 s). From tmpfs there is no backing disk, hence no fault I/O. Costs ~263 MiB of the
 # account's RAM cap; the copy is made by ExecStartPre at every start.
 rustfs_binary_in_ram: false
+# sha256 of the UNPACKED binary of rustfs_version (the zip checksum above covers the download). Every start of a unit with
+# rustfs_binary_in_ram verifies the tmpfs copy against it and refuses to start on a mismatch (fails closed). Change it
+# together with rustfs_version. The binary is already stripped (no debug sections), so there is nothing to shrink.
+rustfs_binary_sha256: "c14fd1216f99efba9cac4bb469a5fa31ea9e461b82b79a28b69280e057613c93"
 rustfs_ram_dir: "/run/user/{{ ansible_facts['user_uid'] }}/crfs"
 rustfs_server_envfile: "{{ rustfs_etc_dir }}/rustfs.env"
 
