@@ -3,7 +3,7 @@
 """iam: one application user per bucket on a RustFS cluster (stdlib only, idempotent).
 
   iam.py --ca CA.pem --env-file ROOT.env --user-env-file APP.env --endpoint https://host:port --bucket NAME
-         [--quota-bytes N] [--policy NAME] [--no-verify]
+         [--quota-bytes N (0 = no quota)] [--policy NAME] [--no-verify]
 
 ROOT.env holds S3_ACCESS_KEY= / S3_SECRET_KEY= of the cluster admin, APP.env the same two lines for the application
 user (access key = user name). Steps (every one may be repeated safely):
@@ -68,7 +68,13 @@ def main():
     st, _, _ = adm("PUT", "/" + a.bucket)
     print(f"bucket {a.bucket}: {st} (200 created, 409 already ours)")
     ok &= st in (200, 409)
-    if a.quota_bytes is not None:
+    if a.quota_bytes == 0:
+        # 0 = no quota: a quota'd bucket answers 503 "authoritative bucket usage is not available yet" until the scanner has
+        # published its usage, which never happened on a cluster that runs with a drive out (see the README)
+        st, _, data = adm("DELETE", "/rustfs/admin/v3/quota/" + a.bucket)
+        print(f"quota cleared: HTTP {st}")
+        ok &= st in (200, 204)
+    elif a.quota_bytes is not None:
         st, _, data = adm("PUT", "/rustfs/admin/v3/set-bucket-quota", {"quota": a.quota_bytes, "quota_type": "HARD"}, "bucket=" + a.bucket)
         print(f"quota {a.quota_bytes}: HTTP {st}")
         ok &= st in (200, 204)
