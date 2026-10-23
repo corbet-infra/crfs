@@ -1,0 +1,153 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+---
+# Replace ONE account of the cluster (a dead or hopeless host) by a fresh account that takes over its slot.
+#   ansible-playbook corbet.crfs.replace -e target=node03 -e check_group=cluster [-e replace_confirm=yes]
+#
+# PREPARED, NOT YET RUN AGAINST A REAL REPLACEMENT. Before using it: read "Replacing a dead account" in the README.
+# The "recovery pending" detection in replace.py matches state words in the replacement-recovery JSON and is unverified.
+# What you must have done by hand, because it is a decision and not a step:
+#   1. the new account exists, its login is in the inventory under the SAME inventory name as the old one (`target`),
+#   2. the endpoint of the slot is unchanged: the endpoint list (RUSTFS_VOLUMES) must be byte-identical to the other nodes'.
+#      If it names the old account by IP address the list changes with the new account and every other node needs
+#      a rolling restart: name the nodes by host names (repoint the name at the new account) to avoid that,
+#   3. the old account is gone or switched off (two nodes must never serve one slot).
+# Stages: preflight on the survivors (nothing is touched if a third drive would be at risk) -> bootstrap the new account
+# (facts, debloat, harden) -> install and start RustFS there (empty data directory) -> wait for the node to heal by
+# itself; if the slot is still out after replace_auto_wait seconds, start the erasure-set heal from a SURVIVOR
+# (a heal started on the replaced node fails) -> wait for recovery -> prove shards on the new drive -> s3check.
+# Nothing here copies data from the old account; never do that by hand either.
+- name: Preflight on the surviving nodes
+  hosts: localhost
+  gather_facts: false
+  vars:
+    check_group: cluster
+  tasks:
+    - name: Refuse without confirmation
+      ansible.builtin.assert:
+        that:
+          - target is defined
+          - replace_confirm | default('no') == 'yes'
+        fail_msg: "pass -e target=<inventory name> -e replace_confirm=yes (this changes a production node)"
+        quiet: true
+    - name: Private scratch
+      ansible.builtin.tempfile:
+        state: directory
+        path: /dev/shm
+        prefix: crfs-replace.
+      register: scratch
+    - name: Run
+      block:
+        - name: Admin credentials file
+          ansible.builtin.copy:
+            content: |
+              S3_ACCESS_KEY={{ lookup('corbet.crfs.sops', hostvars[groups[check_group][0]].rustfs_creds_sops, 'rustfs_access_key') }}
+              S3_SECRET_KEY={{ lookup('corbet.crfs.sops', hostvars[groups[check_group][0]].rustfs_creds_sops, 'rustfs_secret_key') }}
+            dest: "{{ scratch.path }}/env"
+            mode: "0600"
+          no_log: true
+        - name: Preflight
+          ansible.builtin.command:
+            argv: >-
+              {{ ['python3', '-I', playbook_dir ~ '/../scripts/replace.py', '--ca', hostvars[groups[check_group][0]].rustfs_ca_cert_file,
+                  '--env-file', scratch.path ~ '/env', 'preflight', '--target', 'https://' ~ hostvars[target].ansible_host ~ ':' ~ hostvars[target].rustfs_server_port]
+                 + (groups[check_group] | difference([target]) | map('extract', hostvars, 'ansible_host')
+                    | map('regex_replace', '^(.*)$', '--endpoint=https://\1:' ~ hostvars[groups[check_group][0]].rustfs_server_port) | list) }}
+          register: pre
+          changed_when: false
+          failed_when: "'PREFLIGHT-OK' not in pre.stdout"
+        - ansible.builtin.debug:
+            msg: "{{ pre.stdout_lines }}"
+      always:
+        - ansible.builtin.command:
+            argv: [shred, -u, "{{ scratch.path }}/env"]
+          failed_when: false
+          changed_when: false
+        - ansible.builtin.file:
+            path: "{{ scratch.path }}"
+            state: absent
+
+- name: The new account - bootstrap
+  ansible.builtin.import_playbook: bootstrap.yml
+
+- name: The new account - install and start RustFS (empty data directory)
+  ansible.builtin.import_playbook: cluster.yml
+
+- name: Recovery and proof
+  hosts: localhost
+  gather_facts: false
+  vars:
+    check_group: cluster
+    replace_auto_wait: 600       # seconds to give the node to heal by itself (1.0.3 healed an empty drive within ~90 s in a lab)
+    replace_heal_wait: 21600     # seconds for the whole recovery (910 GiB takes hours)
+    survivors: "{{ groups[check_group] | difference([target]) }}"
+    survivor_args: >-
+      {{ survivors | map('extract', hostvars, 'ansible_host')
+         | map('regex_replace', '^(.*)$', '--endpoint=https://\1:' ~ hostvars[groups[check_group][0]].rustfs_server_port) | list }}
+    base: "{{ ['python3', '-I', playbook_dir ~ '/../scripts/replace.py', '--ca', hostvars[groups[check_group][0]].rustfs_ca_cert_file] }}"
+  tasks:
+    - name: Private scratch
+      ansible.builtin.tempfile:
+        state: directory
+        path: /dev/shm
+        prefix: crfs-replace.
+      register: scratch
+    - name: Run
+      block:
+        - name: Admin credentials file
+          ansible.builtin.copy:
+            content: |
+              S3_ACCESS_KEY={{ lookup('corbet.crfs.sops', hostvars[groups[check_group][0]].rustfs_creds_sops, 'rustfs_access_key') }}
+              S3_SECRET_KEY={{ lookup('corbet.crfs.sops', hostvars[groups[check_group][0]].rustfs_creds_sops, 'rustfs_secret_key') }}
+            dest: "{{ scratch.path }}/env"
+            mode: "0600"
+          no_log: true
+        - name: Does the node heal by itself
+          ansible.builtin.command:
+            argv: "{{ base + ['--env-file', scratch.path ~ '/env', 'wait', '--timeout', replace_auto_wait | string] + survivor_args }}"
+          register: auto
+          changed_when: false
+          failed_when: false
+        - name: Start the erasure-set heal from a survivor (only if the slot is still out)
+          ansible.builtin.command:
+            argv: "{{ base + ['--env-file', scratch.path ~ '/env', 'heal', '--endpoint', survivor_args[0] | regex_replace('^--endpoint=', ''), '--pool', '0', '--set', '0'] }}"
+          when: "'RECOVERED' not in auto.stdout"
+          changed_when: true
+        - name: Wait for the recovery to complete
+          ansible.builtin.command:
+            argv: "{{ base + ['--env-file', scratch.path ~ '/env', 'wait', '--timeout', replace_heal_wait | string] + survivor_args }}"
+          register: rec
+          changed_when: false
+          failed_when: "'RECOVERED' not in rec.stdout and 'RECOVERED' not in auto.stdout"
+          when: "'RECOVERED' not in auto.stdout"
+        - name: Final status
+          ansible.builtin.command:
+            argv: "{{ base + ['--env-file', scratch.path ~ '/env', 'status'] + survivor_args }}"
+          register: final
+          changed_when: false
+        - ansible.builtin.debug:
+            msg: "{{ final.stdout_lines }}"
+      always:
+        - ansible.builtin.command:
+            argv: [shred, -u, "{{ scratch.path }}/env"]
+          failed_when: false
+          changed_when: false
+        - ansible.builtin.file:
+            path: "{{ scratch.path }}"
+            state: absent
+
+- name: Shards are physically on the new drive
+  hosts: "{{ target }}"
+  gather_facts: false
+  tasks:
+    - name: Count xl.meta files below the data directory
+      ansible.builtin.shell:
+        cmd: "find {{ rustfs_cluster_data_path }} -name xl.meta -not -path '*/.rustfs.sys/*' | head -20 | wc -l"
+      register: shards
+      changed_when: false
+    - ansible.builtin.assert:
+        that: shards.stdout | int > 0
+        fail_msg: "no object shards on the new drive: the heal did not write them (a readable object proves nothing, see the README)"
+        success_msg: "shards present on the new drive"
+
+- name: Functional check of the whole cluster
+  ansible.builtin.import_playbook: check.yml
