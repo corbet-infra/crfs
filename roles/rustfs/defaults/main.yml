@@ -47,11 +47,20 @@ rustfs_console_enable: false           # console off: no second listener
 # on all of them, in inventory order). Empty = a single node on rustfs_server_datadirs.
 rustfs_cluster_group: ""
 rustfs_cluster_scheme: "{{ 'https' if rustfs_enable_tls else 'http' }}"
+# How the nodes are named in the endpoint list. Empty domain = the node's address (ansible_host). With a domain every node is
+# <inventory name>.<domain>, and the DNS name decides where a slot lives: a replaced account keeps its slot when the name is
+# repointed, the list stays byte-identical. Each name must resolve ON ITS OWN NODE to an address of a local interface (the
+# provider address on eth0 qualifies), the leaf certificate must carry the name (rustfs_tls_names), and the name needs a
+# public DNS record BEFORE the list is rolled out. The endpoint list is persisted layout: switching an existing cluster
+# from addresses to names is a rolling restart of every node with the new list, done once.
+rustfs_cluster_domain: ""
 # Path of the data directory on every node (the same on all), used in the endpoint URLs.
 rustfs_cluster_data_path: "/home/{{ ansible_user }}/cold/data/rustfs"
 # Or give the endpoint URLs yourself, e.g. https://203.0.113.10:9000/home/user/cold/data/rustfs
 rustfs_server_cluster_nodes: >-
-  {{ (groups[rustfs_cluster_group] | map('extract', hostvars, 'ansible_host')
+  {{ ((groups[rustfs_cluster_group] | map('regex_replace', '$', '.' ~ rustfs_cluster_domain) | list
+       if rustfs_cluster_domain | length > 0
+       else groups[rustfs_cluster_group] | map('extract', hostvars, 'ansible_host') | list)
       | map('regex_replace', '^', rustfs_cluster_scheme ~ '://')
       | map('regex_replace', '$', ':' ~ rustfs_server_port ~ rustfs_cluster_data_path) | list)
      if rustfs_cluster_group | length > 0 else [] }}
