@@ -16,6 +16,7 @@ import json
 import os
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 AGENT = os.path.join(HERE, "..", "roles", "quotawatch", "files", "crfs-agent.py")
@@ -32,6 +33,7 @@ def main():
     ap.add_argument("--objects", type=int, default=100)
     ap.add_argument("--size", type=int, default=4 * 1024 * 1024)
     ap.add_argument("--max-bytes", type=int, default=1_000_000_000)
+    ap.add_argument("--workers", type=int, default=4, help="parallel requests (a saturated shared disk needs seconds per object)")
     ap.add_argument("--expect-drives", type=int, default=0)
     ap.add_argument("--expect-parity", type=int, default=0)
     ap.add_argument("--health-path", default="/minio/health/ready")
@@ -87,33 +89,60 @@ def main():
     # 3. objects
     bucket = "fcheck-" + time.strftime("%Y%m%d-%H%M%S")
     st, _, _ = req(eps[0], "PUT", "/" + bucket)
+    for attempt in range(5):          # a node that has just restarted may answer 503 for a few seconds
+        if st == 200:
+            break
+        time.sleep(10)
+        st, _, _ = req(eps[(attempt + 1) % len(eps)], "PUT", "/" + bucket)
     print(f"mb {bucket}: {st}")
     ok &= st == 200
-    shas, t0, up = {}, time.time(), 0
+    if st != 200:
+        print("S3CHECK-FAIL (no bucket, objects skipped)")
+        return 1
+    shas, t0 = {}, time.time()
+    bodies = {}
     for i in range(a.objects):
-        body = os.urandom(a.size)
         key = f"o{i:04d}"
-        shas[key] = hashlib.sha256(body).hexdigest()
-        st, _, _ = req(eps[i % len(eps)], "PUT", f"/{bucket}/{key}", body=body)
-        up += len(body)
-        if st != 200:
-            print(f"PUT {key}: {st}")
-            ok = False
+        bodies[key] = os.urandom(a.size)
+        shas[key] = hashlib.sha256(bodies[key]).hexdigest()
+
+    def put(item):
+        i, key = item
+        st = 0
+        for attempt in range(3):          # a request may hit a node that is in the middle of a re-admission
+            st, _, _ = req(eps[(i + attempt) % len(eps)], "PUT", f"/{bucket}/{key}", body=bodies[key])
+            if st == 200:
+                break
+        return key, st
+
+    with ThreadPoolExecutor(a.workers) as ex:
+        put_bad = [(k, st) for k, st in ex.map(put, enumerate(shas)) if st != 200]
+    for k, st in put_bad:
+        print(f"PUT {k}: {st}")
+    ok &= not put_bad
+    up = a.objects * a.size
+    bodies.clear()
     t1 = time.time()
-    good = bad = down = 0
-    for i, (key, sha) in enumerate(shas.items()):
+
+    def get(item):
+        i, (key, sha) = item
         st, _, data = req(eps[(i + 1) % len(eps)], "GET", f"/{bucket}/{key}")
-        down += len(data)
-        if st == 200 and hashlib.sha256(data).hexdigest() == sha:
-            good += 1
-        else:
-            bad += 1
-            print(f"GET {key}: {st} mismatch")
+        return key, st, len(data), st == 200 and hashlib.sha256(data).hexdigest() == sha
+
+    good = bad = down = 0
+    with ThreadPoolExecutor(a.workers) as ex:
+        for key, st, n, match in ex.map(get, enumerate(shas.items())):
+            down += n
+            if match:
+                good += 1
+            else:
+                bad += 1
+                print(f"GET {key}: {st} mismatch")
     t2 = time.time()
-    for key in shas:
-        req(eps[0], "DELETE", f"/{bucket}/{key}")
+    with ThreadPoolExecutor(a.workers) as ex:
+        list(ex.map(lambda ik: req(eps[ik[0] % len(eps)], "DELETE", f"/{bucket}/{ik[1]}"), enumerate(shas)))
     st, _, _ = req(eps[0], "DELETE", "/" + bucket)
-    print(f"objects={a.objects} size={a.size} put_ok={a.objects} verified={good} bad={bad} "
+    print(f"objects={a.objects} size={a.size} put_ok={a.objects - len(put_bad)} verified={good} bad={bad} "
           f"up={up / 1e6:.0f}MB in {t1 - t0:.1f}s down={down / 1e6:.0f}MB in {t2 - t1:.1f}s bucket_delete={st}")
     ok &= good == a.objects and bad == 0
     print("S3CHECK-OK" if ok else "S3CHECK-FAIL")

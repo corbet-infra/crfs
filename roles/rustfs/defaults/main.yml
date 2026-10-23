@@ -24,6 +24,14 @@ rustfs_log_dir: "{{ rustfs_base_dir }}/log"
 # stdout/stderr of the unit (the user journal is not readable for the account); the quota watch trims it
 rustfs_log_file: "{{ rustfs_log_dir }}/rustfs.log"
 rustfs_start_timeout: 600
+# Run the binary from the account's private tmpfs (/run/user/<uid>, mode 0700) instead of from disk. The static
+# binary is ~263 MiB and is mapped, not read: every page fault reads a 2-4 MiB window from the disk. On a shared
+# host whose queue is saturated by other tenants the two async workers then sit in D state on block-layer tags and
+# the node stops answering TLS handshakes and internode RPC (seen as `storage format quorum not reached` loops
+# and handshakes of 3-13 s). From tmpfs there is no backing disk, hence no fault I/O. Costs ~263 MiB of the
+# account's RAM cap; the copy is made by ExecStartPre at every start.
+rustfs_binary_in_ram: false
+rustfs_ram_dir: "/run/user/{{ ansible_facts['user_uid'] }}/crfs"
 rustfs_server_envfile: "{{ rustfs_etc_dir }}/rustfs.env"
 
 # ---- server
@@ -55,6 +63,10 @@ rustfs_override_cpu_cores: 2
 rustfs_override_memory_bytes: 1310720000     # 1250 MiB, the account cap (page cache included)
 rustfs_tls_reload: true                      # renewed certificates are picked up without a restart
 rustfs_drive_timeout_profile: high_latency   # a shared HDD can exceed the 5 s default liveness budgets
+# The profile does not cover the periodic health probe (write, read, delete of a test object every 15 s, 5 s timeout):
+# on a disk that other tenants keep 100 % busy (0.2-0.7 s per operation, spikes of seconds) a timed-out probe marks the
+# drive faulty and the node's own drive drops out of the set until three recovery probes succeed. Set it per host where the symptom shows.
+rustfs_drive_active_check_timeout_secs: ""      # "" = RustFS default (5 s); 60 matches the high_latency profile
 rustfs_scanner_speed: slow
 rustfs_check_update: false                   # no phone-home at start
 rustfs_log_level: warn

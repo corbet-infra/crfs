@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+---
+# One application user per bucket (the RustFS IAM pattern): the user can use ITS bucket and nothing else.
+#   ansible-playbook corbet.crfs.iam -e check_group=cluster [-e iam_only=<user>]
+# The users are data of your inventory (group variable of the cluster group), nothing is generated here:
+#   iam_users:
+#     - user: jfs-app1                          # access key of the application user, also its RustFS user name
+#       bucket: jfs-app1                        # created if missing; the policy allows only this bucket
+#       sops_file: /path/to/buckets.yml         # sops file holding the secret
+#       secret_sops_key: jfs_app1_secret_key    # key of the secret in that file
+#       access_sops_key: jfs_app1_access_key    # optional; the value must equal `user` (checked)
+#       quota_bytes: 1000000000000              # optional hard bucket quota (default: iam_default_quota_bytes)
+# iam_default_quota_bytes (also a group variable) is the default hard quota of every bucket: 80 percent of the data
+# capacity of ten 910 GiB accounts at 8+2 = 5824 GiB = 6253000000000 bytes. The quota is per bucket, so keep the SUM
+# of all bucket quotas at or below it (RustFS cannot see the provider quota; see the README, "Capacity").
+# Idempotent: re-running sets the same state again. Secrets go from sops into /dev/shm files that are shredded.
+- name: Application users and buckets
+  hosts: localhost
+  gather_facts: false
+  vars:
+    check_group: cluster
+    iam_first: "{{ hostvars[groups[check_group][0]] }}"
+    iam_default_quota_bytes: "{{ iam_first.iam_default_quota_bytes | default(6253000000000) }}"
+    iam_endpoint: "https://{{ iam_first.ansible_host }}:{{ iam_first.rustfs_server_port }}"
+    iam_list: >-
+      {{ iam_first.iam_users | default([]) | selectattr('user', 'in', [iam_only]) | list
+         if iam_only is defined else iam_first.iam_users | default([]) }}
+  tasks:
+    - name: Private scratch
+      ansible.builtin.tempfile:
+        state: directory
+        path: /dev/shm
+        prefix: crfs-iam.
+      register: scratch
+
+    - name: Run
+      block:
+        - name: Admin credentials file
+          ansible.builtin.copy:
+            content: |
+              S3_ACCESS_KEY={{ lookup('corbet.crfs.sops', iam_first.rustfs_creds_sops, 'rustfs_access_key') }}
+              S3_SECRET_KEY={{ lookup('corbet.crfs.sops', iam_first.rustfs_creds_sops, 'rustfs_secret_key') }}
+            dest: "{{ scratch.path }}/root.env"
+            mode: "0600"
+          no_log: true
+
+        - name: Each user
+          ansible.builtin.include_tasks: iam_user.yml
+          loop: "{{ iam_list }}"
+          loop_control:
+            loop_var: iam_item
+            label: "{{ iam_item.user }}"
+      always:
+        - name: Scratch gone
+          ansible.builtin.find:
+            paths: "{{ scratch.path }}"
+          register: leftovers
+        - name: Shred
+          ansible.builtin.command:
+            argv: [shred, -u, "{{ item.path }}"]
+          loop: "{{ leftovers.files }}"
+          loop_control:
+            label: "{{ item.path | basename }}"
+          changed_when: false
+          failed_when: false
+        - ansible.builtin.file:
+            path: "{{ scratch.path }}"
+            state: absent

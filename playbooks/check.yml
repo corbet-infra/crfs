@@ -11,6 +11,7 @@
     check_group: cluster
     check_objects: 100
     check_size: 4194304
+    check_workers: 4        # parallel requests; on a saturated shared disk one 4 MiB PUT takes 5-9 s
     check_expect_drives: 0
     check_expect_parity: 0
   tasks:
@@ -36,7 +37,7 @@
           ansible.builtin.command:
             argv: >-
               {{ ['python3', '-I', (playbook_dir ~ '/../scripts/s3check.py'), '--ca', hostvars[groups[check_group][0]].rustfs_ca_cert_file, '--env-file', scratch.path ~ '/env',
-                  '--objects', check_objects | string, '--size', check_size | string,
+                  '--objects', check_objects | string, '--size', check_size | string, '--workers', check_workers | string,
                   '--expect-drives', check_expect_drives | string, '--expect-parity', check_expect_parity | string]
                  + (groups[check_group] | map('extract', hostvars, 'ansible_host') | map('regex_replace', '^(.*)$', '--endpoint=https://\1:' ~ hostvars[groups[check_group][0]].rustfs_server_port) | list) }}
           register: s3check
