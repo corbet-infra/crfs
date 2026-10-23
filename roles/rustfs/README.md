@@ -54,6 +54,8 @@ SOFTWARE.
 | `rustfs_enable_tls` / `rustfs_ca_cert_file` | true / required | leaf per node signed by your CA (CA key from sops `ca_key`, via stdin, never on disk) |
 | `rustfs_console_enable` | false | console off: no second listener |
 | `rustfs_server_env_extra` | `""` | raw `KEY=VALUE` lines appended to the env file |
+| `rustfs_dirt_tolerant`, `rustfs_dirt_env`, `rustfs_dirt_env_override` | false, bundle, `{}` | keep slow-but-alive drives in the set and widen timeouts for shared disks and flapping nodes (README, "Running on dirt") |
+| `rustfs_durability_mode` | `""` (RustFS `strict`) | `relaxed` / `none`: a data-safety decision, see the comment in `defaults/main.yml` |
 
 TLS layout used by RustFS: `RUSTFS_TLS_PATH` holds `rustfs_cert.pem`, `rustfs_key.pem` and `ca.crt` (the CA that the
 nodes trust for each other). The leaf SAN lists the node's name and address plus `localhost` and `127.0.0.1`.

@@ -81,6 +81,54 @@ rustfs_drive_timeout_profile: high_latency   # a shared HDD can exceed the 5 s d
 # drive faulty and the node's own drive drops out of the set until three recovery probes succeed. Set it per host where the symptom shows.
 rustfs_drive_active_check_timeout_secs: ""      # "" = RustFS default (5 s); 60 matches the high_latency profile
 rustfs_scanner_speed: slow
+
+# ---- durability of acknowledged writes (RustFS 1.0.3, RUSTFS_DURABILITY_MODE). "" = RustFS default `strict`.
+# strict: every PUT fsyncs the shard, xl.meta, a rollback copy and the directory entries of the commit (about eight sequential
+#   fsyncs per drive; on a disk that other tenants keep busy one 4 MiB PUT then takes 15-25 s even for a single client).
+# relaxed: only the shard payload is fdatasynced before the acknowledgement; xl.meta and directory entries stay in the page cache. A
+#   power loss or hypervisor crash of ONE node can lose its newest versions (the other nodes hold them; the unclean-shutdown heal
+#   repairs the node). Killing the process does not lose anything. Upstream: only for nodes in independent power domains.
+# none: no fsync on the object path at all. Losing the node's power loses acknowledged payload on that node.
+# This is a data-safety decision of the operator, therefore it is not part of the bundle below.
+rustfs_durability_mode: ""
+
+# ---- dirt tolerance: shared disks with 50-700 ms per operation and stalls of 20-30 s, nodes that flap in and out.
+# Off by default: it trades fast failure detection for patience. With it on, a slow-but-alive drive stays in the erasure set instead of
+# being marked faulty (which removes it from every PUT and makes the 8+2 set fall below write quorum with only two more slow or
+# flapping nodes), internode RPC and lock timeouts follow the slowest disk instead of cutting it off, and readiness is not withdrawn
+# during a stall. Measured values and the reasons: README section "Running on dirt" and the lab results referenced there.
+rustfs_dirt_tolerant: false
+rustfs_dirt_env:
+  # a drive becomes `offline` only after this many CONSECUTIVE timeouts (default 2; a burst of concurrent operations that all time out
+  # together crosses any small number). Also the caller-side threshold for every remote drive.
+  RUSTFS_DRIVE_SUSPECT_FAILURE_THRESHOLD: "1000"
+  # the active probe (write, read, delete under ONE timeout, default 5 s; `high_latency` does not change it)
+  RUSTFS_DRIVE_ACTIVE_CHECK_TIMEOUT_SECS: "120"
+  # scanner-class timeouts (metadata, disk info, list) do not count as drive failures
+  RUSTFS_DRIVE_TIMEOUT_HEALTH_ACTION: ignore_scanner
+  # readiness is withdrawn after 30 s without a completed object stage: a 20-30 s disk stall trips it on every node and the balancer ejects them all
+  RUSTFS_HEALTH_OBJECT_PROGRESS_ENABLE: "false"
+  # foreground operation timeout (default 30 s; commit/rename/write/read-version and the caller-side timeout of every remote operation)
+  RUSTFS_DRIVE_MAX_TIMEOUT_DURATION: "300"
+  # the profile-aware timeouts must be pinned explicitly, otherwise the line above becomes their fallback and overrides the profile
+  RUSTFS_DRIVE_METADATA_TIMEOUT_SECS: "120"
+  RUSTFS_DRIVE_DISK_INFO_TIMEOUT_SECS: "120"
+  RUSTFS_DRIVE_LIST_DIR_TIMEOUT_SECS: "120"
+  RUSTFS_DRIVE_WALKDIR_TIMEOUT_SECS: "120"
+  RUSTFS_DRIVE_WALKDIR_STALL_TIMEOUT_SECS: "120"
+  RUSTFS_DRIVE_WALKDIR_PEEK_TIMEOUT_SECS: "240"
+  # per-shard read and write stall budgets (default 10 s and 30 s)
+  RUSTFS_OBJECT_DISK_READ_TIMEOUT: "120"
+  RUSTFS_OBJECT_DISK_WRITE_STALL_TIMEOUT: "120"
+  # the RPC deadline must not be shorter than the operation timeouts above (a `Cancelled` RPC is not counted against the drive, but it fails the request)
+  RUSTFS_INTERNODE_RPC_TIMEOUT_SECS: "300"
+  RUSTFS_INTERNODE_CONNECT_TIMEOUT_SECS: "10"
+  RUSTFS_INTERNODE_HTTP2_KEEPALIVE_TIMEOUT_SECS: "60"
+  RUSTFS_H2_KEEP_ALIVE_TIMEOUT: "60"
+  RUSTFS_OBJECT_LOCK_ACQUIRE_TIMEOUT: "20"
+  RUSTFS_OBJECT_LOCK_RPC_TIMEOUT_MS: "10000"
+# per host or group: keys that replace or add to the bundle (an empty string removes nothing; unset the key by not using the bundle)
+rustfs_dirt_env_override: {}
 rustfs_check_update: false                   # no phone-home at start
 rustfs_log_level: warn
 rustfs_log_max_total_bytes: 268435456        # default 2 GiB would count against the disk quota
