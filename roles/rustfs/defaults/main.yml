@@ -155,3 +155,15 @@ rustfs_tls_ips: ["{{ ansible_host }}", "127.0.0.1"]
 rustfs_health_path: /minio/health/ready    # /health answers 200 before the object layer is ready
 rustfs_ready_retries: 60
 rustfs_ready_delay: 5
+
+# ---- host-aware layer: files/crfs-hostwatch.py (python3 standard library only), a user unit beside the RustFS unit
+# On a saturated shared host a node can WEDGE: TCP connects, but the process never completes a TLS handshake. Peers and balancers then hang on it
+# instead of failing at once. The watcher probes the node's own TLS endpoint, kills a wedged node, keeps it down (fence file, also checked by an
+# ExecStartPre gate of the RustFS unit so that Restart=always cannot restart it into the saturated disk) until the disk probes are fast again,
+# and can answer HAProxy's agent-check ("up 100%", "up 40%", "drain", "down") from the same sensors.
+rustfs_hostwatch: false
+rustfs_hostwatch_script: "{{ rustfs_bin_dir }}/crfs-hostwatch.py"
+rustfs_hostwatch_fence_file: "{{ rustfs_base_dir }}/status/fenced"
+rustfs_hostwatch_agent_port: 0         # 0 = no agent responder; otherwise a port of the account that the balancers can reach
+# any option of crfs-hostwatch.py (--help), e.g. {wedge_seconds: 10, healthy_probes: 6, min_fence: 30, healthy_disk_s: 2.0}
+rustfs_hostwatch_options: {}
