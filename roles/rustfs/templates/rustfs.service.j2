@@ -6,10 +6,6 @@ Description=RustFS S3 node ({{ inventory_hostname }})
 Type=notify
 NotifyAccess=main
 EnvironmentFile={{ rustfs_server_envfile }}
-{% if rustfs_hostwatch %}
-# start gate of crfs-hostwatch: no start while the node is fenced (the disk is still saturated); systemd retries after RestartSec
-ExecStartPre=/usr/bin/python3 {{ rustfs_hostwatch_script }} --gate --fence-file {{ rustfs_hostwatch_fence_file }}
-{% endif %}
 {% if rustfs_binary_in_ram %}
 # The binary runs from the account's private tmpfs (see rustfs_binary_in_ram); install replaces the file, so a stale copy is never kept.
 ExecStartPre=/usr/bin/install -D -m 0700 {{ rustfs_bin_dir }}/rustfs/{{ rustfs_member }} {{ rustfs_ram_dir }}/{{ rustfs_member }}

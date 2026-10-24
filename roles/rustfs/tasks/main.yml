@@ -105,10 +105,6 @@
     XDG_RUNTIME_DIR: "/run/user/{{ ansible_facts['user_uid'] }}"
   when: rustfs_unit is changed
 
-- name: Host-aware layer (crfs-hostwatch)
-  ansible.builtin.include_tasks: hostwatch.yml
-  when: rustfs_hostwatch
-
 - name: A restart is due when binary, TLS material, environment or unit changed
   ansible.builtin.set_fact:
     rustfs_config_changed: >-
