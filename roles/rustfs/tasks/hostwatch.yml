@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+---
+# crfs-hostwatch: script, user unit, enabled and (re)started when it changed. It never starts or stops RustFS by itself unless the node wedges.
+- name: Status directory (private)
+  ansible.builtin.file:
+    path: "{{ rustfs_base_dir }}/status"
+    state: directory
+    mode: "0700"
+
+- name: crfs-hostwatch script
+  ansible.builtin.copy:
+    src: crfs-hostwatch.py
+    dest: "{{ rustfs_hostwatch_script }}"
+    mode: "0700"
+  register: rustfs_hw_script
+
+- name: crfs-hostwatch unit
+  ansible.builtin.template:
+    src: crfs-hostwatch.service.j2
+    dest: "{{ ansible_facts['user_dir'] }}/.config/systemd/user/crfs-hostwatch.service"
+    mode: "0640"
+  register: rustfs_hw_unit
+
+- name: Reload the user manager
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+    scope: user
+  environment:
+    XDG_RUNTIME_DIR: "/run/user/{{ ansible_facts['user_uid'] }}"
+  when: rustfs_hw_unit is changed
+
+- name: crfs-hostwatch enabled, restarted when its script or unit changed
+  ansible.builtin.systemd_service:
+    name: crfs-hostwatch.service
+    enabled: true
+    state: "{{ 'restarted' if (rustfs_hw_script is changed or rustfs_hw_unit is changed) else 'started' }}"
+    scope: user
+  environment:
+    XDG_RUNTIME_DIR: "/run/user/{{ ansible_facts['user_uid'] }}"
