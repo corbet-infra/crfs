@@ -148,10 +148,40 @@ class Watch:
         self.started_at = None
         self.agent_text = "up 100%"
         self.log_lines = []
+        self.unit_key = None
+        self.unit_checked = 0
 
-    def log(self, msg):
-        line = "%s %s" % (time.strftime("%H:%M:%S"), msg)
-        print(line, flush=True)
+    def log(self, msg, persist=True):
+        print("%s %s" % (time.strftime("%H:%M:%S"), msg), flush=True)
+        if persist and self.a.event_log:
+            self.persist("%s %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%S%z"), msg))
+
+    def persist(self, line):
+        """one line per decision in a size-capped file (rotated to .1 at --event-log-max bytes, one generation kept)"""
+        try:
+            path = self.a.event_log
+            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+            if os.path.exists(path) and os.path.getsize(path) >= self.a.event_log_max:
+                os.replace(path, path + ".1")
+            with open(path, "a") as f:
+                f.write(line)
+        except Exception:
+            pass
+
+    def watch_unit(self):
+        """log every change of the RustFS unit's invocation or result with systemd's own exit reason"""
+        if not self.a.show_cmd or now() - self.unit_checked < 10:
+            return
+        self.unit_checked = now()
+        r = self.run_cmd(self.a.show_cmd)
+        if r is None or r.returncode != 0:
+            return
+        props = dict(l.split("=", 1) for l in r.stdout.splitlines() if "=" in l)
+        key = (props.get("InvocationID"), props.get("ActiveState"), props.get("Result"))
+        if key != self.unit_key:
+            if self.unit_key is not None:
+                self.log("unit: " + " ".join("%s=%s" % kv for kv in sorted(props.items())) + " | " + self.status_json())
+            self.unit_key = key
 
     def run_cmd(self, cmd):
         try:
@@ -192,6 +222,7 @@ class Watch:
         a, s = self.a, self.s
         s.probe_disk()
         s.probe_psi()
+        self.watch_unit()
         running = self.active()
         if running:
             s.probe_tls()
@@ -266,7 +297,7 @@ class Watch:
                 self.log("step failed: %s %s" % (type(e).__name__, e))
             if now() - last_status > self.a.status_every:
                 last_status = now()
-                self.log(self.status_json())
+                self.log(self.status_json(), persist=False)
                 try:
                     open(self.a.status_file, "w").write(self.status_json())
                 except Exception:
@@ -284,6 +315,9 @@ def main():
     p.add_argument("--kill-cmd", required=False, help="e.g. 'systemctl --user kill -s KILL rustfs.service'")
     p.add_argument("--start-cmd", required=False, help="e.g. 'systemctl --user start --no-block rustfs.service'")
     p.add_argument("--active-cmd", required=False, help="exit status 0 while the node process runs, e.g. 'systemctl --user is-active --quiet rustfs.service'")
+    p.add_argument("--event-log", default=None, help="append every decision and every RustFS unit change as one line to this file")
+    p.add_argument("--event-log-max", type=int, default=1000000)
+    p.add_argument("--show-cmd", default=None, help="e.g. 'systemctl --user show rustfs.service -p InvocationID -p ActiveState -p Result -p ExecMainStatus -p ExecMainCode -p NRestarts'")
     p.add_argument("--interval", type=float, default=2.0)
     p.add_argument("--tls-timeout", type=float, default=3.0)
     p.add_argument("--disk-every", type=float, default=5.0, help="seconds between disk probes")
