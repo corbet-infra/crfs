@@ -33,6 +33,7 @@ base.update({
     "rustfs_erasure_set_drive_count": 1, "rustfs_cluster_scheme": "https", "rustfs_enable_tls": True, "rustfs_tls_path": "/t",
 })
 base["lookup"] = lambda *a: "x"
+base["ansible_facts"] = {"user_dir": "/home/u", "user_uid": 1000}
 
 
 def render(**over):

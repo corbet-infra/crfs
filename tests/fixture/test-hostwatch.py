@@ -42,7 +42,8 @@ a = argparse.Namespace(
     host="127.0.0.1", port=port, data_dir=tmp, fence_file=os.path.join(tmp, "fenced"), status_file="/dev/null",
     kill_cmd=f"sh -c 'rm -f {active}; touch {tmp}/killed'", start_cmd=f"sh -c 'touch {active} {tmp}/started'", active_cmd=f"test -f {active}",
     interval=0.3, tls_timeout=0.4, disk_every=0.5, wedge_seconds=2.0, start_grace=0.0, min_fence=1.0, max_fence=8.0, flap_window=30.0,
-    healthy_disk_s=2.0, healthy_probes=3, slow_disk_s=3.0, drain_disk_s=15.0, agent_port=0, agent_bind="127.0.0.1", status_every=1000)
+    healthy_disk_s=2.0, healthy_probes=3, slow_disk_s=3.0, drain_disk_s=15.0, agent_port=0, agent_bind="127.0.0.1", status_every=1000,
+    show_cmd=None, event_log=None, event_log_max=1000000)
 w = hw.Watch(a)
 
 
