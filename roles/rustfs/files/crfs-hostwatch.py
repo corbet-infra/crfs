@@ -16,7 +16,7 @@ What it does, in this order of importance:
 3. Start gate. `--gate` exits non-zero while the node is fenced; use it as `ExecStartPre=` of the RustFS unit so that
    `Restart=always` cannot restart the process into a saturated disk.
 
-Sensors (cheap, no root, all optional): own TLS health probe, a disk probe that repeats the sync chain of one PUT on the data
+Sensors (light, no root, all optional): own TLS health probe, a disk probe that repeats the sync chain of one PUT on the data
 filesystem (create, write, fsync, fsync of the directory, rename, unlink) with a hard time limit, host-wide I/O pressure from
 /proc/pressure/io when it exists. State is kept in memory and in a small JSON file; the fence flag is a file.
 """

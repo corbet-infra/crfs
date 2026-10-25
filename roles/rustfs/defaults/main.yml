@@ -92,13 +92,13 @@ rustfs_scanner_speed: slow
 # This is a data-safety decision of the operator, therefore it is not part of the bundle below.
 rustfs_durability_mode: ""
 
-# ---- dirt tolerance: shared disks with 50-700 ms per operation and stalls of 20-30 s, nodes that flap in and out.
+# ---- tolerance bundle: shared disks with 50-700 ms per operation and stalls of 20-30 s, nodes that flap in and out.
 # Off by default: it trades fast failure detection for patience. With it on, a slow-but-alive drive stays in the erasure set instead of
 # being marked faulty (which removes it from every PUT and makes the 8+2 set fall below write quorum with only two more slow or
 # flapping nodes), internode RPC and lock timeouts follow the slowest disk instead of cutting it off, and readiness is not withdrawn
-# during a stall. Measured values and the reasons: README section "Running on dirt" and the lab results referenced there.
-rustfs_dirt_tolerant: false
-rustfs_dirt_env:
+# during a stall. Measured values and the reasons: README section "Running on busy shared disks" and the lab results referenced there.
+rustfs_tolerance_tolerant: false
+rustfs_tolerance_env:
   # a drive becomes `offline` only after this many CONSECUTIVE timeouts (default 2; a burst of concurrent operations that all time out
   # together crosses any small number). Also the caller-side threshold for every remote drive.
   RUSTFS_DRIVE_SUSPECT_FAILURE_THRESHOLD: "1000"
@@ -128,7 +128,7 @@ rustfs_dirt_env:
   RUSTFS_OBJECT_LOCK_ACQUIRE_TIMEOUT: "20"
   RUSTFS_OBJECT_LOCK_RPC_TIMEOUT_MS: "10000"
 # per host or group: keys that replace or add to the bundle (an empty string removes nothing; unset the key by not using the bundle)
-rustfs_dirt_env_override: {}
+rustfs_tolerance_env_override: {}
 rustfs_check_update: false                   # no phone-home at start
 rustfs_log_level: warn
 rustfs_log_max_total_bytes: 268435456        # default 2 GiB would count against the disk quota
