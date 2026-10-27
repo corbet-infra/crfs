@@ -1,5 +1,6 @@
 __pycache__/
 *.pyc
 *.tar.gz
-facts/
+/facts/
 known_hosts
+.pytest_cache/

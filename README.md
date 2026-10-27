@@ -8,14 +8,13 @@ installed outside the account's home directory.
 
 | Role | What it does |
 |---|---|
-| `facts` | Installs a tiny stdlib-Python agent and writes a JSON fact sheet per account (limits, cgroup, quota, ports, memory) |
-| `debloat` | Switches off the shop image's media stack, torrent clients and rootless Docker; stops leftovers by exact PID; reports what the provider restarts |
-| `harden` | Account modes, ONE restricted SSH key (no forwarding; `from=` only if you give a source list), `umask 077`, "other" bits removed from our trees, listener audit, security fact sheet |
 | `rustfs` | Pinned, checksummed RustFS binary, TLS leaf per node from your own CA, `systemd --user` unit, distributed mode over an inventory group, `/minio/health/ready` waits, rolling restarts |
 | `quotawatch` | Timer that records disk / file / RAM usage against the account's limits (and pushes it into the cluster) |
 
-Plugins: `corbet.crfs.sops_accounts` (inventory from sops files; passwords are never in inventory output) and
-`corbet.crfs.sops` (lookup of ONE sops value).
+The box basics (inventory plugin, fact sheets, debloat, hardening, TLS leaf) are the sibling collection
+[cpmd](https://git.corbet.ch/corbet-infra/cpmd), which this one depends on; SeaweedFS has its own collection,
+[cswd](https://git.corbet.ch/corbet-infra/cswd). Playbooks of this collection: `cluster`, `service`, `check`, `bucket`,
+`iam`, `iam_user`, `replace`.
 
 ## What the platform imposes (and how the roles deal with it)
 
@@ -25,7 +24,7 @@ Plugins: `corbet.crfs.sops_accounts` (inventory from sops files; passwords are n
 | **cgroup v1, about 1250 MiB RAM per account, page cache included** | `MemoryMax` / `MemoryHigh` in a user unit are *not enforced* on cgroup v1; the account as a whole is capped and the kernel may kill any process of it. The unit carries `OOMScoreAdjust=300` so the S3 node is the preferred victim. Remove the shop's media stack and Docker first: they eat 200-400 MiB. |
 | 2 CPU cores per account | Fine for erasure coding of 4 MiB objects; this is a cold store, not a database. |
 | ~910 GiB soft quota, ~455k files | `quotawatch` records both; RustFS stores small objects inline in `xl.meta`, large ones as parts, so watch the file count with many small objects. |
-| Assigned ports | Only the ports the shop assigned are reachable from outside. Put yours in `rustfs_server_port`; `facts` tells you which ones you can bind. |
+| Assigned ports | Only the ports the shop assigned are reachable from outside. Put yours in `rustfs_server_port`; the cpmd `facts` role tells you which ones you can bind. |
 | Shared host, other tenants | TLS everywhere (own CA), console disabled, no second listener, host keys pinned (`StrictHostKeyChecking=yes`). |
 | The shop restarts what you stop | A root cron of the provider restarts rootless Docker for every account with `dockerEnabled` in the account config, and rtorrent unless `~/.rtorrentDisable` exists. The role uses the marker where one exists and *reports* provider-owned starters; switching Docker off for good is a panel / support request. |
 
@@ -55,7 +54,7 @@ return 503). `/minio/health/ready` flips only when the node can serve. All waits
   100k objects, i.e. about 1.5 TiB at 16 MiB objects and less with smaller objects. Adding accounts to the same erasure
   set does not raise the limit (each account holds every object); more erasure sets or larger accounts do.
 * RAM per node: roughly 100-150 MiB RSS idle; in a simulated 8+2 cluster under load about 450 MiB RSS and about 640 MiB
-  peak for the whole account cgroup, which fits the 1250 MiB cap only after the debloat step.
+  peak for the whole account cgroup, which fits the 1250 MiB cap only after cpmd's debloat step.
 * Each object write fans out to all ten accounts: the cluster's egress and ingress are Internet traffic of the
   accounts. Check your plan: Pulsed Media plans advertise a 10G port but some state a *burst-egress allowance of about
   500 GiB per month*; the S3 endpoint must never be on a read path that can exceed it. Light checks only (the bundled
@@ -63,19 +62,19 @@ return 503). `/minio/health/ready` flips only when the node can serve. All waits
 
 ## Quick start
 
-1. Create sops files (see `examples/accounts.sample.yml`): the account list (host, ssh_user, ssh_password), the
-   cluster secrets (`rustfs_access_key`, `rustfs_secret_key`, `ca_key`) and later the admin SSH key (`admin_ssh_key`).
+1. Set up the inventory and the sops account files as described in the cpmd README (its `examples/`), and add the
+   cluster secrets (`rustfs_access_key`, `rustfs_secret_key`, `ca_key`) in a sops file.
    Make a CA (`openssl req -x509 ...`, EC P-256, keep the key only in sops) and put the *certificate* where Ansible can read it.
-2. Copy `examples/` next to your playbooks, edit the paths and addresses (documentation addresses are used there),
-   `ansible-galaxy collection install git+https://git.corbet.ch/corbet-infra/crfs.git`.
-3. Pin host keys: `tools/scan-hostkeys known_hosts` (first contact is trust-on-first-use; verify from a second vantage point).
+2. Copy this collection's `examples/` next to cpmd's, edit the paths and addresses (documentation addresses are used there),
+   `ansible-galaxy collection install git+https://git.corbet.ch/corbet-infra/crfs.git` (pulls cpmd).
+3. Pin host keys with cpmd's `tools/scan-hostkeys known_hosts` (first contact is trust-on-first-use; verify from a second vantage point).
 4. **Try everything on one account first**, then one production account, then the rest:
 
 ```sh
-ansible-playbook corbet.crfs.facts     -e target=playground
-ansible-playbook corbet.crfs.bootstrap -e target=playground --check --diff
-ansible-playbook corbet.crfs.bootstrap -e target=playground
-CRFS_AUTH=key ansible -m ping playground          # after the admin key is installed by `harden`
+ansible-playbook corbet.cpmd.facts     -e target=playground
+ansible-playbook corbet.cpmd.bootstrap -e target=playground --check --diff
+ansible-playbook corbet.cpmd.bootstrap -e target=playground
+CPMD_AUTH=key ansible -m ping playground          # after the admin key is installed by cpmd's `harden`
 ansible-playbook corbet.crfs.cluster --check --diff   # dry run of the distributed bring-up
 ansible-playbook corbet.crfs.cluster                  # install, start all nodes together, wait for ready
 ansible-playbook corbet.crfs.check -e check_group=cluster -e check_expect_drives=10 -e check_expect_parity=2
@@ -297,19 +296,20 @@ Tests: `tests/fixture/test-hostwatch.py` (state machine) and the env-file render
   (1.25 GiB RAM, ext4, directory as drive, shared HDD). Everything here was tested at small scale; re-test before bumping the pin.
 * A provider quota error is not understood by RustFS (see above); the bucket quota is the guard, not a replacement for watching `quotawatch`.
 * The agent and the playbooks assume Debian 12 userland (python3.11, systemd --user, `ss`, `screen`) and x86_64.
-* Connections use the SSH password only for the bootstrap; `harden` installs one key with the options of `harden_authorized_options`. `harden_ssh_from` is optional: an empty list means no `from=` (use that when your egress address is not yours to control; a `from=` list that misses the controller locks the key out and leaves the password login as the way back). `playbooks/sshkey.yml` rewrites only the key line, one account at a time, and proves a fresh key login.
-* `debloat` cannot switch off what the provider restarts as root (Docker is the example); it stops the processes and tells you.
+* Connections use the SSH password only for the bootstrap (cpmd); its `harden` role installs one key, see the cpmd README for `harden_ssh_from`.
 * Metrics are OTLP push only (no scrape endpoint); the roles do not set up a collector. Poll the health JSON instead.
+* The scripts load the box agent (its SigV4 client) from the cpmd collection installed next to this one.
 * The collection ships no mc / rc client; `scripts/s3check.py`, `scripts/bucket.py` and `scripts/iam.py` are stdlib SigV4 clients good enough for checks, quotas and application users.
 * On a saturated host every process of the account is slow, not only RustFS (SSH logins and Ansible tasks take minutes); a restart of such a node can take up to ten minutes to become ready.
 * Scanner and heal have open upstream issues (single-object auto-heal concurrency, scanner recovery after a peer restart): check
   scanner status after each roll.
 
+* Changing the namespace of the three collections: `tools/set-namespace <new>`.
+
 ## Tests
 
-* `tests/fixture/test-own-procs.sh` - the PID-exact process stopper.
 * `tests/fixture/test-envfile.py` - renders the RustFS env file template with plain jinja2 and checks the tolerance bundle, its overrides and the durability switch.
-* `tests/fixture/test-inventory.sh` - lookup and inventory plugin end to end with a throw-away age key.
+* `tests/fixture/test-hostwatch.py` - the wedge watchdog state machine.
 * `tools/leak-scan.sh [patterns]` - run before every push of this public repository.
 
 ## License

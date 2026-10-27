@@ -5,14 +5,14 @@
   ansible.builtin.copy:
     content: |
       S3_ACCESS_KEY={{ iam_item.user }}
-      S3_SECRET_KEY={{ lookup('corbet.crfs.sops', iam_item.sops_file, iam_item.secret_sops_key) }}
+      S3_SECRET_KEY={{ lookup('corbet.cpmd.sops', iam_item.sops_file, iam_item.secret_sops_key) }}
     dest: "{{ scratch.path }}/app.env"
     mode: "0600"
   no_log: true
 
 - name: "{{ iam_item.user }}: the stored access key is the user name"
   ansible.builtin.assert:
-    that: lookup('corbet.crfs.sops', iam_item.sops_file, iam_item.access_sops_key) == iam_item.user
+    that: lookup('corbet.cpmd.sops', iam_item.sops_file, iam_item.access_sops_key) == iam_item.user
     quiet: true
   no_log: true
   when: iam_item.access_sops_key is defined

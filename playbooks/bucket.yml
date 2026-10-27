@@ -22,8 +22,8 @@
         - name: Credentials file
           ansible.builtin.copy:
             content: |
-              S3_ACCESS_KEY={{ lookup('corbet.crfs.sops', hostvars[groups[check_group][0]].rustfs_creds_sops, 'rustfs_access_key') }}
-              S3_SECRET_KEY={{ lookup('corbet.crfs.sops', hostvars[groups[check_group][0]].rustfs_creds_sops, 'rustfs_secret_key') }}
+              S3_ACCESS_KEY={{ lookup('corbet.cpmd.sops', hostvars[groups[check_group][0]].rustfs_creds_sops, 'rustfs_access_key') }}
+              S3_SECRET_KEY={{ lookup('corbet.cpmd.sops', hostvars[groups[check_group][0]].rustfs_creds_sops, 'rustfs_secret_key') }}
             dest: "{{ scratch.path }}/env"
             mode: "0600"
           no_log: true

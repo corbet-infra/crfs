@@ -22,7 +22,7 @@ import os
 import sys
 import time
 
-AGENT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "roles", "quotawatch", "files", "crfs-agent.py")
+AGENT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "cpmd", "roles", "agent", "files", "crfs-agent.py")
 spec = importlib.util.spec_from_file_location("crfs_agent", AGENT)
 ba = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ba)

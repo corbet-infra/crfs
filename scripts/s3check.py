@@ -19,7 +19,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-AGENT = os.path.join(HERE, "..", "roles", "quotawatch", "files", "crfs-agent.py")
+AGENT = os.path.join(HERE, "..", "..", "cpmd", "roles", "agent", "files", "crfs-agent.py")
 spec = importlib.util.spec_from_file_location("box_agent", AGENT)
 ba = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ba)

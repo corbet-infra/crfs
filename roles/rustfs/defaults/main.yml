@@ -139,8 +139,8 @@ rustfs_rpc_secret_sops_key: ""
 # ---- credentials (root user of the cluster); read from sops at run time, never in a variable file
 # Absolute path of a sops file with the keys rustfs_access_key and rustfs_secret_key (required).
 rustfs_creds_sops: ""
-rustfs_root_user: "{{ lookup('corbet.crfs.sops', rustfs_creds_sops, 'rustfs_access_key') }}"
-rustfs_root_password: "{{ lookup('corbet.crfs.sops', rustfs_creds_sops, 'rustfs_secret_key') }}"
+rustfs_root_user: "{{ lookup('corbet.cpmd.sops', rustfs_creds_sops, 'rustfs_access_key') }}"
+rustfs_root_password: "{{ lookup('corbet.cpmd.sops', rustfs_creds_sops, 'rustfs_secret_key') }}"
 
 # ---- TLS from the cluster CA (CA certificate public, CA key in sops, signing happens on the controller)
 rustfs_enable_tls: true
@@ -148,7 +148,7 @@ rustfs_ca_cert_file: ""                # path of the CA certificate on the contr
 rustfs_ca_key_sops_file: "{{ rustfs_creds_sops }}"
 rustfs_ca_key_sops_key: ca_key
 rustfs_leaf_days: 825
-rustfs_tls_names: ["{{ crfs_label | default(inventory_hostname) }}", localhost]
+rustfs_tls_names: ["{{ cpmd_label | default(inventory_hostname) }}", localhost]
 rustfs_tls_ips: ["{{ ansible_host }}", "127.0.0.1"]
 
 # ---- health / waits

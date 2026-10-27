@@ -1,12 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 ---
-# Where the admin may connect from (authorized_keys from="..."). If your egress address changes, bootstrap
-# again by password (it stays valid) and update the list.
-harden_ssh_from:
-  - 203.0.113.5
-harden_admin_pubkey: "ssh-ed25519 AAAA...example admin@example.com"
-
-# RustFS: shared credentials and CA (sops file with rustfs_access_key, rustfs_secret_key, ca_key; CA certificate public)
+# RustFS: shared credentials and CA (sops file with rustfs_access_key, rustfs_secret_key, ca_key; CA certificate public).
+# The harden_* variables and the inventory belong to the cpmd collection (its examples/ directory).
 rustfs_creds_sops: /path/to/cluster.sops.yml
 rustfs_ca_cert_file: /path/to/ca.pem
 rustfs_server_port: 12000         # a port your account may bind and that is reachable from outside
+# the fact sheet of cpmd probes this port for bindability
+facts_probe_ports: ["{{ rustfs_server_port }}"]
