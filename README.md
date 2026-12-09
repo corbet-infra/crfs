@@ -416,12 +416,6 @@ Tests are standalone scripts (there is no CI configuration in the repository):
 private-key blocks, age/sops material and, when `gitleaks` is installed, gitleaks findings; an optional patterns
 file lists extra identifiers to reject.
 
-## Design direction
-
-Design decisions for the system this repository is part of.
-
-- nixs3 deploys S3 gateways and mounts; cvgw, crfs, cswd and cjfs hold the code.
-
 ## License
 
 LGPL-3.0-or-later (`LICENSE`, plus the GPL-3.0 it refers to in `COPYING`). The `rustfs` role's variable names follow
