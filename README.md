@@ -1,316 +1,420 @@
 <!-- SPDX-License-Identifier: LGPL-3.0-or-later -->
-# corbet.crfs - a RustFS cluster on rented Pulsed Media seedboxes
+# corbet.crfs - RustFS on rented seedbox accounts
 
-An Ansible collection that turns rented seedbox accounts (Pulsed Media "Storage Box" class: shared Debian VMs,
-**no root**, one unprivileged user) into the nodes of one distributed, erasure-coded
-[RustFS](https://github.com/rustfs/rustfs) S3 cluster. Nothing runs as root, nothing needs `become`, nothing is
-installed outside the account's home directory.
+An Ansible collection that installs and configures [RustFS](https://github.com/rustfs/rustfs) (an S3-compatible,
+erasure-coded object store) as rootless `systemd --user` units on unprivileged seedbox accounts. It provides a
+distributed mode in which every member of an inventory group becomes one drive of a single erasure set, issues a
+TLS leaf per node from a CA held in sops, and adds a periodic account quota watch. Nothing runs as root and nothing
+uses `become`.
 
-| Role | What it does |
+The collection contains two roles (`rustfs`, `quotawatch`), seven playbook files, standard-library Python helper
+scripts and two fixture tests. It ships no Ansible modules or plugins.
+
+| Role | Purpose |
 |---|---|
-| `rustfs` | Pinned, checksummed RustFS binary, TLS leaf per node from your own CA, `systemd --user` unit, distributed mode over an inventory group, `/minio/health/ready` waits, rolling restarts |
-| `quotawatch` | Timer that records disk / file / RAM usage against the account's limits (and pushes it into the cluster) |
+| `rustfs` | Pinned, checksummed RustFS binary; TLS leaf per node; `systemd --user` unit; distributed endpoint list over an inventory group; readiness waits; start/restart/drain tasks; optional wedge watchdog |
+| `quotawatch` | Timer that records disk, file and RAM usage of the account and can push a copy into the cluster's `crfs-ops` bucket |
 
-The box basics (inventory plugin, fact sheets, debloat, hardening, TLS leaf) are the sibling collection
-[cpmd](https://git.corbet.ch/corbet-infra/cpmd), which this one depends on; SeaweedFS has its own collection,
-[cswd](https://git.corbet.ch/corbet-infra/cswd). Playbooks of this collection: `cluster`, `service`, `check`, `bucket`,
-`iam`, `iam_user`, `replace`.
-
-## What the platform imposes (and how the roles deal with it)
-
-| Constraint | Consequence |
+| Playbook file | Purpose |
 |---|---|
-| No root | Everything is `systemd --user`; the account must have lingering sessions (the shop enables it). Ansible connects as the user, no `become` anywhere. |
-| **cgroup v1, about 1250 MiB RAM per account, page cache included** | `MemoryMax` / `MemoryHigh` in a user unit are *not enforced* on cgroup v1; the account as a whole is capped and the kernel may kill any process of it. The unit carries `OOMScoreAdjust=300` so the S3 node is the preferred victim. Remove the shop's media stack and Docker first: they eat 200-400 MiB. |
-| 2 CPU cores per account | Fine for erasure coding of 4 MiB objects; this is a cold store, not a database. |
-| ~910 GiB soft quota, ~455k files | `quotawatch` records both; RustFS stores small objects inline in `xl.meta`, large ones as parts, so watch the file count with many small objects. |
-| Assigned ports | Only the ports the shop assigned are reachable from outside. Put yours in `rustfs_server_port`; the cpmd `facts` role tells you which ones you can bind. |
-| Shared host, other tenants | TLS everywhere (own CA), console disabled, no second listener, host keys pinned (`StrictHostKeyChecking=yes`). |
-| The shop restarts what you stop | A root cron of the provider restarts rootless Docker for every account with `dockerEnabled` in the account config, and rtorrent unless `~/.rtorrentDisable` exists. The role uses the marker where one exists and *reports* provider-owned starters; switching Docker off for good is a panel / support request. |
+| `cluster.yml` | Configure every node without starting, start stopped nodes together, rolling-restart changed nodes one at a time |
+| `service.yml` | One-off start / stop / restart of the RustFS unit |
+| `check.yml` | Functional S3 check of the whole cluster from the controller |
+| `bucket.yml` | Create a bucket and set a hard byte quota |
+| `iam.yml` | Create one application user per bucket and verify the access pattern |
+| `iam_user.yml` | Task file included by `iam.yml` once per user (not a standalone playbook) |
+| `replace.yml` | Replace one dead account by a fresh one that takes over its slot |
 
-### Why `/minio/health/ready`
+## Requirements
 
-RustFS answers `GET /health` with 200 as soon as the process listens, **before** the object layer is ready (PUTs then
-return 503). `/minio/health/ready` flips only when the node can serve. All waits and any load balancer in front must use it.
+- Ansible `>= 2.16.0` (`meta/runtime.yml`).
+- The sibling collection `corbet.cpmd >= 0.1.0` (`galaxy.yml`). The `rustfs` role uses its `tls` role and `sops`
+  lookup; `quotawatch` includes its `agent` role; `replace.yml` imports its `bootstrap` playbook.
+- Debian `bookworm` on x86_64, a rootless `systemd --user` session with lingering enabled, and a Python 3 on the
+  target.
+- A CA certificate readable on the controller and a sops file with the cluster credentials (see below).
 
-### Sizing 8+2 on ten accounts
+## Minimal usage
 
-* Erasure set: 10 drives, `RUSTFS_STORAGE_CLASS_STANDARD=EC:2` -> 8 data + 2 parity shards. Any 2 accounts may be down;
-  reads and writes keep working (verified in a 4-node EC:2 test: 1 and 2 nodes stopped, objects still read, one write
-  accepted with 1 node down).
-* Disk space alone would give 8/10 of the raw: ten accounts of 910 GiB = about 7.1 TiB. **In practice the file quota
-  is the limit, not the disk space** (next paragraph).
-* **File-limit arithmetic.** The provider's soft file limit is 500 files per GiB of disk quota; the hard limit is
-  25 % higher, but above the soft limit writes only work for a grace period, so size against the soft limit
-  ([knowledge base article](https://pulsedmedia.com/clients/index.php/knowledgebase/113/Is-there-a-fixed-number-of-inodes-per-TB-How-file-limits-are-calculated.html);
-  every file, directory and symlink counts). With 8+2 every
-  account holds a piece of EVERY object, and RustFS uses about 3.7 files and directories per object per drive (measured
-  2026-10-25: 446 objects = 1,632 entries; small objects stored inline in `xl.meta` use fewer). About 76k files are already
-  taken by the account's own platform files (measured 2026-10-25 on one 1 TB account). So:
+Inventory (`examples/inventory/` shows the same structure). `EC:2` needs at least four drives, so the example
+uses four hosts:
 
-  `max objects = (disk_quota_GiB x 500 - platform_files) / 3.7`
+```yaml
+all:
+  vars:
+    ansible_user: user
+    rustfs_creds_sops: /path/to/cluster.sops.yml   # keys: rustfs_access_key, rustfs_secret_key, ca_key
+    rustfs_ca_cert_file: /path/to/ca.pem
+    rustfs_server_port: 9000
+  children:
+    cluster:
+      hosts:
+        host-a:
+          ansible_host: 192.0.2.10
+        host-b:
+          ansible_host: 192.0.2.11
+        host-c:
+          ansible_host: 192.0.2.12
+        host-d:
+          ansible_host: 192.0.2.13
+      vars:
+        rustfs_cluster_group: cluster
+        rustfs_storage_class_standard: "EC:2"
+```
 
-  `quota -s` over SSH shows your own quota and usage. With 1 TB accounts (a soft limit of about 455k files) that is roughly
-  100k objects, i.e. about 1.5 TiB at 16 MiB objects and less with smaller objects. Adding accounts to the same erasure
-  set does not raise the limit (each account holds every object); more erasure sets or larger accounts do.
-* RAM per node: roughly 100-150 MiB RSS idle; in a simulated 8+2 cluster under load about 450 MiB RSS and about 640 MiB
-  peak for the whole account cgroup, which fits the 1250 MiB cap only after cpmd's debloat step.
-* Each object write fans out to all ten accounts: the cluster's egress and ingress are Internet traffic of the
-  accounts. Check your plan: Pulsed Media plans advertise a 10G port but some state a *burst-egress allowance of about
-  500 GiB per month*; the S3 endpoint must never be on a read path that can exceed it. Light checks only (the bundled
-  functional check moves about 800 MB).
-
-## Quick start
-
-1. Set up the inventory and the sops account files as described in the cpmd README (its `examples/`), and add the
-   cluster secrets (`rustfs_access_key`, `rustfs_secret_key`, `ca_key`) in a sops file.
-   Make a CA (`openssl req -x509 ...`, EC P-256, keep the key only in sops) and put the *certificate* where Ansible can read it.
-2. Copy this collection's `examples/` next to cpmd's, edit the paths and addresses (documentation addresses are used there),
-   `ansible-galaxy collection install git+https://git.corbet.ch/corbet-infra/crfs.git` (pulls cpmd).
-3. Pin host keys with cpmd's `tools/scan-hostkeys known_hosts` (first contact is trust-on-first-use; verify from a second vantage point).
-4. **Try everything on one account first**, then one production account, then the rest:
+Install the collections and run the cluster playbook:
 
 ```sh
-ansible-playbook corbet.cpmd.facts     -e target=playground
-ansible-playbook corbet.cpmd.bootstrap -e target=playground --check --diff
-ansible-playbook corbet.cpmd.bootstrap -e target=playground
-CPMD_AUTH=key ansible -m ping playground          # after the admin key is installed by cpmd's `harden`
-ansible-playbook corbet.crfs.cluster --check --diff   # dry run of the distributed bring-up
-ansible-playbook corbet.crfs.cluster                  # install, start all nodes together, wait for ready
-ansible-playbook corbet.crfs.check -e check_group=cluster -e check_expect_drives=10 -e check_expect_parity=2
+ansible-galaxy collection install git+https://git.corbet.ch/corbet-infra/crfs.git   # pulls corbet.cpmd
+ansible-playbook corbet.crfs.cluster --check --diff    # dry run
+ansible-playbook corbet.crfs.cluster                   # configure, start all, wait for ready
+ansible-playbook corbet.crfs.check -e check_group=cluster \
+    -e check_expect_drives=4 -e check_expect_parity=2  # EC:2 over four drives
 ```
 
-`cluster` installs and configures everything first and starts nothing; nodes that are not running are started
-together (a distributed set needs quorum), nodes that were running and whose configuration changed are restarted one
-at a time with a readiness wait in between.
+The accounts must first be prepared with `corbet.cpmd`: the `rustfs` role uses its `tls` role and `sops` lookup,
+`quotawatch` includes its `agent` role, and `replace.yml` imports its `bootstrap` playbook. `cluster.yml` itself
+only handles RustFS and the quota watch.
 
-## What the `rustfs` role sets on every node (and why)
+## Playbook interface
 
-| Setting | Value | Reason |
+All playbooks run from the controller (`hosts: localhost`) except `cluster.yml`, `service.yml` and the target
+plays of `replace.yml`.
+
+| Playbook | Variables | Notes |
 |---|---|---|
-| Release | 1.0.3 on **all** nodes, checksum verified | 1.0.1 has a runaway mmap read loop on spinning disks; 1.0.2 and later fix eight security advisories. Never mix versions except during a roll. |
-| `RUSTFS_STORAGE_CLASS_STANDARD` | `EC:2` | With ten drives RustFS picks EC:4 (6+4) by itself; 8+2 exists only when this is set. Parity is stored per object and changing it later rewrites nothing. |
-| `RUSTFS_ERASURE_SET_DRIVE_COUNT` | number of nodes | Pins one ten-wide set; cannot be changed for an initialised pool. Endpoint list, order and set width must never change afterwards. |
-| `RUSTFS_OVERRIDE_CPU_CORES`, `RUSTFS_OVERRIDE_MEMORY_BYTES` | `2`, `1310720000` | RustFS reads cgroup limits at the root cgroup path, which under `systemd --user` shows the host. |
-| `RUSTFS_TLS_PATH` + `RUSTFS_TLS_RELOAD_ENABLE` | node leaf, CA as `ca.crt` | TLS on the S3 listener, which also carries internode RPC. |
-| `RUSTFS_CONSOLE_ENABLE` | false | No second listener. |
-| `RUSTFS_DRIVE_TIMEOUT_PROFILE` | `high_latency` | A busy shared HDD can exceed the 5 s drive-liveness budget. |
-| `RUSTFS_SCANNER_SPEED`, object data cache | `slow`, off | Scanner shares two cores and a shared disk; the body cache costs RAM and cannot help 4 MiB blocks. |
-| `RUSTFS_OBS_LOG_MAX_TOTAL_SIZE_BYTES`, `RUSTFS_CHECK_UPDATE` | 256 MiB, false | Logs count against the disk quota; no phone-home. |
-| `rustfs_binary_in_ram` (off by default) | binary runs from `/run/user/<uid>/crfs` (private tmpfs) | See "A node that stalls on a saturated host" below. Costs about 263 MiB of the account's RAM cap. |
-| Unit | `Type=notify`, `Restart=always`, `RestartSec=10`, `TimeoutStopSec=30` | RustFS can abort under cancellation bursts; it must come back by itself. |
+| `cluster.yml` | `target` (default `cluster`) | Runs `quotawatch` and `rustfs` on every target, starts stopped nodes with `strategy: free`, then restarts changed nodes with `serial: 1` and a readiness/drain wait |
+| `service.yml` | `target` (required), `action` = `start` \| `stop` \| `restart`, `service_serial` (default `1`) | `stop` never touches anything else; `start` / `restart` wait for ready |
+| `check.yml` | `check_group` (default `cluster`), `check_objects` (default `100`), `check_size` (default `4194304`), `check_workers` (default `4`), `check_expect_drives` (default `0`), `check_expect_parity` (default `0`) | Writes credentials to `/dev/shm` and shreds them; fails unless `s3check.py` prints `S3CHECK-OK` |
+| `bucket.yml` | `check_group` (default `cluster`), `bucket` (required), `quota_bytes` (optional) | Without `quota_bytes` it only shows the current quota |
+| `iam.yml` | `check_group` (default `cluster`), `iam_users` (inventory variable), `iam_only` (optional user name), `iam_default_quota_bytes` (default `6253000000000`) | See the `iam_users` entry keys below |
+| `iam_user.yml` | included with `iam_item` | One user: credentials, optional access-key check, bucket/user/policy/verification |
+| `replace.yml` | `target` (required), `check_group` (default `cluster`), `replace_confirm` (must be `yes`), `replace_auto_wait` (default `600`), `replace_heal_wait` (default `21600`) | Preflight, bootstrap, install, self-heal or erasure-set heal, recovery wait, shard proof, functional check |
 
-Every one of them is a role variable (`rustfs_*`), plus `rustfs_server_env_extra` for anything else. After the first
-bring-up **verify 8+2**: `check_expect_drives=<n> check_expect_parity=2` in the `check` playbook (reads
-`/rustfs/admin/v3/info`), or `rc admin info cluster`.
+Each entry of `iam_users` (a group variable of the target group) has these keys:
 
-## Suitable for
-
-Large objects that are written once and read rarely, where a reader can wait: backups, archives, media originals behind a
-cache. Not suitable for many small objects (file quota), databases, or interactive reads of uncached data (see Disk I/O priority).
-
-## Disk I/O priority
-
-Storage accounts sit in the low disk-priority band (the plan shows e.g. "Archive (5)"). The host's BFQ scheduler shares disk
-time by a per-account weight (`blkio.bfq.weight` of the user slice under `/sys/fs/cgroup/blkio/user.slice/`). Priority only
-matters while the host's disks are busy; otherwise the account gets full speed. Measured on a ten-box cluster (2026-10-24/25):
-
-* Through a client, 70-90 % of PUTs and 71-98 % of GETs succeeded on the first try; a 16 MiB PUT took 8-127 s.
-* A write stalls in the `rename_data` commit stage while it waits for write quorum (8 of 10) when two or three hosts are busy.
-* I/O pressure reached 97 % on a busy host; CPU pressure was 7-15 %, so CPU is not the bottleneck.
-* The provider sells a higher disk-priority extra (see Upgrade Options in the shop).
-
-Clients need long timeouts and retries; example for JuiceFS: `--io-retries 20 --get-timeout 300` with the writeback cache. The bundled
-functional check uses a 20 s timeout, so it can fail on a busy cluster while the data is fine.
-
-## Operating it
-
-**Health and load balancing.** Use `GET /minio/health/ready` (200 only when the node can serve reads). A load
-balancer should probe fast and retry: `inter 2s fall 2 rise 3`, `retries 3`, `option redispatch`,
-`on-marked-down shutdown-sessions`, TLS verified against your CA, upstream idle keep-alive below 75 s (RustFS closes
-idle HTTP/1.1 connections after 75 s). The docs' example (`inter 10s fall 3`) leaves a 30 s window in which a dead
-node still receives traffic. With 8+2 and three nodes down all survivors answer 503 (reads are impossible then anyway).
-Never expose `/rustfs/admin/`, `/minio/admin/`, `/rustfs/rpc/` or `/rustfs/peer/` on the public side of a proxy.
-
-**Rolling restart.** RustFS 1.0.3 has no server-side gate for it. The `cluster` playbook restarts one node, waits for its
-`/minio/health/ready` and then waits until no node of the cluster lists unavailable drives
-(`details.storage.unavailableDrives`) before it touches the next one.
-
-**Capacity and the provider quota.** RustFS sees the free space of the whole shared filesystem, not your account quota,
-and a provider quota error (EDQUOT) is not mapped to "disk full" (it may look like a faulty drive). So set a **bucket
-quota** (hard, byte based) at about 80 percent of the data capacity: 8+2 of ten 910 GiB accounts = 7280 GiB of data
-capacity, so about 5.8 TiB (`playbooks/bucket.yml`, `scripts/bucket.py`). Bucket quota rejects PUTs with
-`InvalidRequest: Bucket quota exceeded` (tested: 8 MiB quota accepts 2 x 3 MiB, refuses the third). A fresh bucket with a
-quota answers 503 "authoritative bucket usage is not available yet" until the scanner's leader has finished a full cycle: about a
-minute on a quiet single node, but much longer on ten saturated shared disks (see below; `GET /rustfs/admin/v3/scanner/status`
-on the node whose `cycle_schedule.execution_role` is `leader`). Create quota'd buckets well before clients connect. **On our cluster the usage never became available**: five hours after the bucket was
-created every node still answered 503, although the scanner leader completed cycles (16 recorded, the leader role moves between nodes) and
-the cluster ran with one drive out all that time (the usage may only count as authoritative from a complete scan). A quota'd bucket that
-is not writable is worse than none, so `iam.py --quota-bytes 0` / `quota_bytes: 0` clears the quota (`DELETE /rustfs/admin/v3/quota/<bucket>`);
-the bucket quota as the provider-quota guard is NOT in force until a quota'd test bucket becomes writable on a 10-of-10 cluster.
-Watch the per-account quota with `quotawatch` (`~/cold/status/quota.json`, also pushed into the cluster).
-
-**A node that stalls on a saturated host (`rustfs_binary_in_ram`).** The shop hosts are shared with other tenants whose
-reads saturate the disk queue and the page cache. The RustFS binary is a 263 MiB static executable that is *mapped*, not
-read; every page fault pulls a read-around window from the disk (the hosts use `read_ahead_kb=4096`, about 1.3 MB per
-fault on average). On two of our ten hosts the kernel kept evicting the text pages, so the two async workers sat in D
-state on `blk_mq_get_tag` (`/proc/<pid>/task/*/wchan`) re-reading the binary: 44 GB read in 14 hours by a node whose data
-directory held 1.2 MB, only ~50 `read()` syscalls (`rchar`), 33 000 major faults; the other eight hosts read about nothing.
-Symptoms: TLS handshakes of 3 to 30 s (healthy: 0.1 s), `RemoteClientUnavailable: internode channel acquisition deadline
-elapsed` and `storage format quorum not reached` in the node's own log, peers marking the drive suspect/faulty, and a
-restart loop while the unit waits for quorum. It is **not** a configuration problem: environment, certificate (SANs
-checked with `openssl s_client -verify_ip`), endpoint list and port were identical to the healthy nodes, and endpoints
-given as IP addresses are "local" without any name resolution. How to recognise it: per node
-`awk '/read_bytes/{print $2}' /proc/<pid>/io` against `awk '{print $12}' /proc/<pid>/stat` (major faults) and
-`/proc/pressure/io`. The fix is to take the disk out of the code path: `rustfs_binary_in_ram: true` makes the unit copy the
-binary to the account's private tmpfs (`ExecStartPre=install -D -m 0700`, mode 0700 directory, never `/dev/shm`, which
-other tenants can pre-create) and run it from there. Measured on the playground box under the same kind of load: cold
-start from disk 10 to 12 s and 183 MB read, from tmpfs 0.6 to 2.4 s and 0 bytes, no major faults, steady state
-identical; kill -9 and restart come back from tmpfs. Set it per host (a host variable) only where the symptom shows up.
-The copy is made at every start and checked against `rustfs_binary_sha256` (the pinned hash of the unpacked binary of
-`rustfs_version`, written to `~/cold/etc/rustfs.sha256`): `ExecStartPre=sha256sum -c` fails the start on a mismatch (tested
-by corrupting the pin: the unit stays down). The release binary is already stripped (203 MiB of code, 19 MiB rodata, no
-debug sections), so there is nothing to shrink. Memory: the tmpfs copy is charged to the account's memory cgroup
-(`memory.stat` `shmem`, 266 MiB). Under 64 parallel 4 MiB PUT+GET the node's RSS peaked at 483 MiB, so node plus copy is
-about 750 MiB of the 1250 MiB cap before the other things of the account (shop panel, provider Docker); the page cache is
-reclaimable. `RUSTFS_RUNTIME_WORKER_THREADS` above the CPU override did not change anything in a steady-state test and the
-stall cannot be reproduced on a healthy host, so it is not set.
-
-**A node whose own drive keeps dropping out.** Symptom: every node lists the same drive in
-`details.storage.unavailableDrives` (`runtimeState: offline`, `hostOnline: true`), and the node's own log says
-`Disk health check timed out` followed by `Disk health check rejected operation because disk is marked faulty`. RustFS probes
-every drive (write, read and delete of a test object, every 15 s, timeout 5 s) and marks it suspect, then offline, when
-probes time out; the `high_latency` profile does not raise that probe timeout. On a disk that other tenants keep 100 % busy
-(`/proc/diskstats`: busy 100 %, 170-280 ms per read and 280-700 ms per write, against 14 ms and 44 % on a healthy host) a
-probe exceeds 5 s now and then and the drive leaves the set for minutes. `rustfs_drive_active_check_timeout_secs: 30` (off by default) sets
-`RUSTFS_DRIVE_ACTIVE_CHECK_TIMEOUT_SECS`. It helps against stalls of a few seconds only: on a host whose disk stalled for
-more than 30 s (log: `Disk health check timed out ... timeout_secs: 30`, `operation still pending 17955 ms`) a 30 s probe timeout
-did not keep the drive online. A raised timeout also keeps a very slow drive in the set, where it can slow writes down. A restart brings the drive back until the next
-timeout. If a host stays this slow after that (disk 100 % busy, tens of seconds per probe), the account is the problem, not the settings: ask the provider for another
-host (a dead drive costs one of the two parity shards).
-
-**Running on busy shared disks (`rustfs_tolerance_tolerant`, `rustfs_durability_mode`).** On shared seedbox hosts the disk can be kept 100 % busy by
-other tenants (reads of 50-260 ms, writes of 150-700 ms, stalls of 20-30 s) and some accounts flap in and out. It was reproduced in a VM lab
-(ten RustFS 1.0.3 processes, 8+2, TLS, `dm-delay` latency, `dm-suspend` stalls, SIGKILL flaps, cold reads, a JuiceFS-like client with
-4 MiB blocks, 30 s response-header timeout, 11 tries per PUT). What it showed, with the
-settings of this role written today ("defaults") against the tolerance bundle (3 repetitions, identical load):
-
-| | defaults | `rustfs_tolerance_tolerant` + `rustfs_durability_mode: relaxed` |
+| Key | Required | Meaning |
 |---|---|---|
-| PUT attempts that failed (503, reset, timeout) | 53 % | 36 % |
-| single-try PUT with a 60 s timeout succeeds | 58 % | 89 % |
-| drive-faulty rejections / operation timeouts per 4 min | 29 / 14 | 0 / 0 |
-| PUT operations that exhaust 11 tries (EIO) | 3 of 60 | 3 of 80 |
-| one 4 MiB PUT, one client thread (strace) | 17-24 s | 6.5 s |
+| `user` | yes | RustFS user name and S3 access key of the application user (at least 3 characters) |
+| `bucket` | yes | Bucket the user may use; created if missing |
+| `sops_file` | yes | sops file holding the secret |
+| `secret_sops_key` | yes | key of the secret in that sops file (at least 8 characters) |
+| `access_sops_key` | no | if set, its value must equal `user` (checked) |
+| `quota_bytes` | no | hard bucket quota; defaults to `iam_default_quota_bytes` |
 
-* **Why a PUT is slow.** In RustFS's default `strict` durability one 4 MiB PUT is about eight dependent `fsync`s per drive (shard
-  `fdatasync`, `xl.meta`, rollback copy, every parent directory), so 10-17 s on a drive that needs 1.6 s per sync; the PUT is acknowledged when 8 of 10 drives
-  are done and seven drives are slow. `rustfs_durability_mode: relaxed` keeps the shard `fdatasync` and leaves `xl.meta` and the directory
-  entries to the page cache: a power loss of ONE node can lose its newest versions (the other nodes hold them; the unclean-shutdown heal repairs it); a killed process loses
-  nothing. Upstream wants independent power domains for it. It is a decision, hence a variable of its own and not part of the bundle.
-* **What the bundle sets** (`rustfs_tolerance_env`; every key overridable per host through `rustfs_tolerance_env_override`): a drive goes offline only after
-  1000 consecutive timeouts (default 2), probe and operation timeouts of 120-300 s instead of 5-30 s, RPC deadline 300 s, connect timeout 10 s, HTTP/2 keep-alive timeouts 60 s, lock
-  timeouts 20 s / 10 s, readiness not withdrawn after 30 s without a completed object stage. It makes RustFS wait for a slow drive instead of
-  dropping it, which with 8+2 matters because two more slow or flapping nodes already take the set below write quorum.
-* **What it does not fix.** With ten accounts and 8+2, three impaired nodes at the same moment (flapping or stalled) leave neither reads nor writes with quorum;
-  in the lab plan that was 12-20 % of the time. A client that gives up after 30 s per request (JuiceFS: hard-coded response-header timeout) and after
-  11 tries / 5 minutes still sees about 4 % of its PUT operations fail. Two ways out, both outside RustFS settings: JuiceFS `--writeback --max-uploads 2` (the application never sees a
-  PUT error; blocks wait minutes on the client disk) and more parity (`rustfs_storage_class_standard: "EC:4"`, 6+4, 60 % usable; applies to new objects only).
-* **Never enable** `RUSTFS_GET_LOCKSTEP_DATA_SHARDS_ONLY_ENABLE` (1.0.3: permanent HTTP 500 on objects that have exactly 8 live shards), nor
-  `RUSTFS_OBJECT_DISK_WRITE_STALL_TIMEOUT=0` (waits for all ten drives forever) nor `RUSTFS_DRIVE_ACTIVE_MONITORING=false` (nothing re-admits a drive).
-* **Caveats.** Hung or black-holed peers are tried on every operation with the bundle (10 s connect timeout each); a killed process is refused instantly. The lab has no queueing
-  at the disk and uses one noisy host; read the table as direction and size, not as a promise.
+## Role `rustfs` variables
 
-**Endpoints by DNS name: what happens when DNS misbehaves** (`rustfs_cluster_domain`; RustFS 1.0.3, measured with four nodes in
-private network namespaces on the playground box, a controllable DNS server, `Restart=always RestartSec=10` emulated; the
-resolver of the static musl binary has no cache and honours `/etc/resolv.conf` only):
+Defaults are from `roles/rustfs/defaults/main.yml`.
 
-| Situation | Behaviour |
+### Release and layout
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `rustfs_version` | `1.0.3` | Pinned release |
+| `rustfs_download_url` | GitHub release URL built from `rustfs_version` | Download location (musl x86_64 zip) |
+| `rustfs_sha256` | pinned hash | Checksum of the downloaded zip |
+| `rustfs_member` | `rustfs` | File name inside the release archive |
+| `rustfs_base_dir` | `{{ user_dir }}/cold` | Root of all account data |
+| `rustfs_bin_dir` | `{{ rustfs_base_dir }}/bin` | Unpacked binary and the watchdog script |
+| `rustfs_etc_dir` | `{{ rustfs_base_dir }}/etc` | Environment file and pinned checksum |
+| `rustfs_tls_dir` | `{{ rustfs_base_dir }}/tls` | Leaf material shared with other services |
+| `rustfs_tls_path` | `{{ rustfs_base_dir }}/tls-rustfs` | Directory `RUSTFS_TLS_PATH` points at |
+| `rustfs_server_datadirs` | `[{{ rustfs_base_dir }}/data/rustfs]` | Data directory for a single node |
+| `rustfs_log_dir` | `{{ rustfs_base_dir }}/log` | Log directory |
+| `rustfs_log_file` | `{{ rustfs_log_dir }}/rustfs.log` | Unit stdout/stderr file (`""` disables the redirect) |
+| `rustfs_start_timeout` | `600` | `TimeoutStartSec` of the unit |
+| `rustfs_binary_in_ram` | `false` | Run the binary from the account's private tmpfs instead of disk |
+| `rustfs_binary_sha256` | pinned hash | sha256 of the unpacked binary, verified on every tmpfs start |
+| `rustfs_ram_dir` | `/run/user/{{ user_uid }}/crfs` | Private tmpfs directory |
+| `rustfs_server_envfile` | `{{ rustfs_etc_dir }}/rustfs.env` | Environment file path |
+
+### Server and cluster
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `rustfs_server_port` | `9000` | S3 port |
+| `rustfs_server_addr` | `""` | Listen address; empty means all interfaces |
+| `rustfs_site_region` | `""` | Value for `RUSTFS_REGION` when set |
+| `rustfs_console_enable` | `false` | Console listener (off by default) |
+| `rustfs_cluster_group` | `""` | Inventory group forming one distributed set; empty = single node |
+| `rustfs_cluster_scheme` | `https` if TLS else `http` | Scheme of the endpoint URLs |
+| `rustfs_cluster_domain` | `""` | If set, endpoints are `<inventory name>.<domain>` instead of addresses |
+| `rustfs_cluster_data_path` | `/home/{{ ansible_user }}/cold/data/rustfs` | Data path used in the endpoint URLs |
+| `rustfs_server_cluster_nodes` | computed | Endpoint URL list, or `[]` for a single node |
+| `rustfs_storage_class_standard` | `EC:2` | Parity (`""` for a single drive) |
+| `rustfs_server_env_extra` | `""` | Raw `KEY=VALUE` lines appended to the env file |
+
+### Node tuning
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `rustfs_erasure_set_drive_count` | number of cluster nodes | Pins the erasure-set width at first start |
+| `rustfs_override_cpu_cores` | `2` | Value for `RUSTFS_OVERRIDE_CPU_CORES` |
+| `rustfs_override_memory_bytes` | `1310720000` | Value for `RUSTFS_OVERRIDE_MEMORY_BYTES` |
+| `rustfs_tls_reload` | `true` | Pick up renewed certificates without a restart |
+| `rustfs_drive_timeout_profile` | `high_latency` | RustFS drive-timeout profile |
+| `rustfs_drive_active_check_timeout_secs` | `""` | Explicit health-probe timeout; empty = RustFS default |
+| `rustfs_scanner_speed` | `slow` | Scanner speed |
+| `rustfs_durability_mode` | `""` | `strict` (default), `relaxed` or `none` |
+| `rustfs_tolerance_tolerant` | `false` | Enable the tolerance bundle (below) |
+| `rustfs_tolerance_env` | bundle map | Keys and values of the tolerance bundle |
+| `rustfs_tolerance_env_override` | `{}` | Per-host/group replacements or additions to the bundle |
+| `rustfs_check_update` | `false` | Startup update check |
+| `rustfs_log_level` | `warn` | `RUSTFS_OBS_LOGGER_LEVEL` |
+| `rustfs_log_max_total_bytes` | `268435456` | Log size cap |
+| `rustfs_object_data_cache` | `false` | In-memory object data cache |
+| `rustfs_rpc_secret_sops_key` | `""` | sops key for `RUSTFS_RPC_SECRET`; empty = derive from root keys |
+
+### Credentials and TLS
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `rustfs_creds_sops` | `""` (required) | Absolute path of a sops file with `rustfs_access_key` and `rustfs_secret_key` |
+| `rustfs_root_user` | `lookup('corbet.cpmd.sops', rustfs_creds_sops, 'rustfs_access_key')` | Cluster root access key |
+| `rustfs_root_password` | `lookup('corbet.cpmd.sops', rustfs_creds_sops, 'rustfs_secret_key')` | Cluster root secret |
+| `rustfs_enable_tls` | `true` | Enable TLS on the S3 listener |
+| `rustfs_ca_cert_file` | `""` (required with TLS) | CA certificate path on the controller |
+| `rustfs_ca_key_sops_file` | `{{ rustfs_creds_sops }}` | sops file holding the CA key |
+| `rustfs_ca_key_sops_key` | `ca_key` | Key of the CA key in that file |
+| `rustfs_leaf_days` | `825` | Validity of the issued leaf |
+| `rustfs_tls_names` | `[{{ cpmd_label | default(inventory_hostname) }}, localhost]` | SAN DNS names |
+| `rustfs_tls_ips` | `[{{ ansible_host }}, 127.0.0.1]` | SAN IP addresses |
+
+### Health and watchdog
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `rustfs_health_path` | `/minio/health/ready` | Readiness path used by all waits |
+| `rustfs_ready_retries` | `60` | Readiness retries |
+| `rustfs_ready_delay` | `5` | Seconds between readiness retries |
+| `rustfs_hostwatch` | `false` | Install and enable `crfs-hostwatch` |
+| `rustfs_hostwatch_script` | `{{ rustfs_bin_dir }}/crfs-hostwatch.py` | Installed script path |
+| `rustfs_hostwatch_fence_file` | `{{ rustfs_base_dir }}/status/fenced` | Fence marker read by the start gate |
+| `rustfs_hostwatch_agent_port` | `0` | HAProxy agent-check port; `0` disables it |
+| `rustfs_hostwatch_options` | `{}` | Extra `crfs-hostwatch.py` options (names with underscores), e.g. `{wedge_seconds: 10, healthy_probes: 6}` |
+
+### Tolerance bundle keys (`rustfs_tolerance_env`)
+
+| Key | Value |
 |---|---|
-| Name of a peer or of the node itself gives SERVFAIL, timeout or an unreachable resolver at **start** | The node exits within 2-4 s with `FATAL ... local-host detection failed for host '<name>': failed to lookup address information: Try again`; the supervisor restarts it every ~12 s (9 restarts in 100 s), it needs no hands: **full cluster 10 s after DNS returned**. |
-| A peer name gives NXDOMAIN at start (record missing) | The node stays alive, listens on nothing, retries; **ready 12-22 s after the record appeared**. No crash loop. |
-| Resolver unreachable (refused) or black-holed **while the cluster runs** | Running nodes keep serving, but they cannot re-resolve when a pooled connection breaks: peers mark the affected drives faulty one by one (in the black-hole run two of four drives were gone from two nodes' view within 10-30 s). A long DNS outage therefore costs quorum even though every node is up. Recovery ~10 s after DNS returns. |
-| Half of the queries lost | A restarting node needs one extra restart cycle (~12 s); nothing else. The boxes have two resolvers in `resolv.conf`, which is much better than the single resolver of the test. |
-| Name repointed to a new, empty account (TTL 30 s) | Peers reach the new address within seconds, no restart of the others (the heal itself could not be judged in the test: its plain directories shared one filesystem, which the replacement admission refuses). |
+| `RUSTFS_DRIVE_SUSPECT_FAILURE_THRESHOLD` | `1000` |
+| `RUSTFS_DRIVE_ACTIVE_CHECK_TIMEOUT_SECS` | `120` |
+| `RUSTFS_DRIVE_TIMEOUT_HEALTH_ACTION` | `ignore_scanner` |
+| `RUSTFS_HEALTH_OBJECT_PROGRESS_ENABLE` | `false` |
+| `RUSTFS_DRIVE_MAX_TIMEOUT_DURATION` | `300` |
+| `RUSTFS_DRIVE_METADATA_TIMEOUT_SECS` | `120` |
+| `RUSTFS_DRIVE_DISK_INFO_TIMEOUT_SECS` | `120` |
+| `RUSTFS_DRIVE_LIST_DIR_TIMEOUT_SECS` | `120` |
+| `RUSTFS_DRIVE_WALKDIR_TIMEOUT_SECS` | `120` |
+| `RUSTFS_DRIVE_WALKDIR_STALL_TIMEOUT_SECS` | `120` |
+| `RUSTFS_DRIVE_WALKDIR_PEEK_TIMEOUT_SECS` | `240` |
+| `RUSTFS_OBJECT_DISK_READ_TIMEOUT` | `120` |
+| `RUSTFS_OBJECT_DISK_WRITE_STALL_TIMEOUT` | `120` |
+| `RUSTFS_INTERNODE_RPC_TIMEOUT_SECS` | `300` |
+| `RUSTFS_INTERNODE_CONNECT_TIMEOUT_SECS` | `10` |
+| `RUSTFS_INTERNODE_HTTP2_KEEPALIVE_TIMEOUT_SECS` | `60` |
+| `RUSTFS_H2_KEEP_ALIVE_TIMEOUT` | `60` |
+| `RUSTFS_OBJECT_LOCK_ACQUIRE_TIMEOUT` | `20` |
+| `RUSTFS_OBJECT_LOCK_RPC_TIMEOUT_MS` | `10000` |
 
-So the names add one dependency: the boxes must reach their resolvers. The unit's restart policy absorbs short outages; plan
-rolling restarts when DNS is healthy (a roll during a resolver outage just loops until it returns).
+## Role `quotawatch` variables
 
-**Application users (`playbooks/iam.yml`, `scripts/iam.py`).** One RustFS IAM user per bucket, never the cluster admin
-key for an application. For every entry of `iam_users` (a variable of your cluster group; secrets stay in sops) the
-playbook creates the bucket with a hard quota, adds the user, adds the canned policy `bucket-<bucket>` (`s3:*` on
-`arn:aws:s3:::<bucket>` and `<bucket>/*`, nothing else) and attaches it; it then proves the pattern as that user: PUT, GET
-and DELETE in its own bucket work, a PUT into another bucket is refused with 403, the bucket listing shows only its own.
-Plain JSON admin API (`add-user`, `add-canned-policy`, `idp/builtin/policy/attach`), idempotent.
-The default quota of every bucket is `iam_default_quota_bytes` (80 percent of the 8+2 data capacity, see above); the quota
-is per bucket, so the sum over all buckets must stay below it.
+Defaults are from `roles/quotawatch/defaults/main.yml`.
 
-**Replacing a dead account.** A new account has an empty directory, and RustFS 1.0.3 does not heal it by itself:
-automatic replacement is only admitted for a drive that is its own mount point on a different device, which a
-directory never is (the escape hatch is `RUSTFS_UNSAFE_BYPASS_DISK_CHECK=true`; leave it off until you have tested it).
-Conflicting lab results: one lab run found no self-heal, a later 10-process lab on 1.0.3 healed an empty replacement drive
-by itself within 90 s (with and without `RUSTFS_UNSAFE_BYPASS_DISK_CHECK`). `playbooks/replace.yml` therefore waits for the
-self-heal first and starts the erasure-set heal from a survivor only if the slot is still out (prepared, **not yet run
-against a real replacement**; `scripts/replace.py` preflight and status were run read-only against a live cluster).
-**Endpoints by IP address:** a replacement account has another address. If `RUSTFS_VOLUMES` names the nodes by IP, the
-list changes and all other nodes need the new list and a rolling restart (the persisted layout checks counts and set width,
-and the slot is tied to the position in the list and the drive's UUID, but this was not tested). Name the nodes by host
-names from the start and repoint the name to the new account; each name must resolve on its own node to an address of a local interface.
-The procedure that matches the source and docs (check each step on a lab cluster first):
+| Variable | Default | Purpose |
+|---|---|---|
+| `quotawatch_interval` | `5min` | Timer interval (`OnUnitActiveSec`) |
+| `quotawatch_push` | `true` | Push the quota record into the `crfs-ops` bucket |
+| `quotawatch_s3_port` | `{{ rustfs_server_port | default(9000) }}` | Local S3 port the push talks to |
+| `quotawatch_creds_sops` | `{{ rustfs_creds_sops | default('') }}` | sops file with the S3 credentials; required when pushing |
+| `quotawatch_box_name` | `{{ inventory_hostname }}` | Box name written to `~/cold/etc/box-name` and used in the unit |
+| `quotawatch_units_watched` | `[rustfs.service]` | User units whose state the watch reports |
 
-1. Make sure the cluster is otherwise healthy (all other nodes ready; EC:2 survives two losses, not three).
-2. Record pool, set and slot of the lost drive (`rc admin info storage`).
-3. Provision the new account with the same roles; same binary version, same env file, same TLS bundle, same host name
-   (point the old name or address at the new account), **empty** data directory. Never copy files from the old one.
-4. Start the unit; its slot stays offline (`UnformattedDisk`) until a heal task writes the format.
-5. From a **surviving** node start the erasure-set heal through the admin API (`POST /rustfs/admin/v3/heal/` with
-   `pool` and `set`, SigV4); a heal started on the replaced node fails with "No available disk found for set".
-6. Watch `GET /rustfs/admin/v4/heal/replacement-recovery` and heal status. Healing is one object at a time; a 910 GiB
-   account takes hours to a day. Verify physically that shards exist on the new drive; a readable object proves nothing.
-7. Only then take the next node through maintenance.
+The role installs `corbet.cpmd.agent`, writes `~/cold/etc/s3-ops.env` when pushing, and enables
+`crfs-quota.timer`, which runs `/usr/bin/python3 -I %h/cold/bin/crfs-agent quota [--push]`.
 
-### Wedge watchdog (`rustfs_hostwatch`)
+## Rendered environment file
 
-On a saturated shared host a node can wedge: the TCP port accepts, but the process never completes a TLS handshake. Peers and the balancer then hang on it until their timeouts instead of getting an instant refusal, which is worse than a dead node. `crfs-hostwatch` is an optional user unit (python3 standard library only) beside the RustFS unit:
+`roles/rustfs/templates/rustfs.env.j2` writes `RUSTFS_*` keys from the variables above.
 
-- it probes the node's own TLS endpoint; when the probe fails for `wedge_seconds` (10) in a row it kills the process and keeps it down (fence file);
-- the RustFS unit has an `ExecStartPre` gate, so `Restart=always` cannot restart it into the saturated disk; the node is re-admitted after `healthy_probes` (6) consecutive fast disk probes (a repeat of one PUT's sync chain, `healthy_disk_s` 2.0), with a doubling fence time if it wedges again soon;
-- optionally it answers HAProxy's `agent-check` (`rustfs_hostwatch_agent_port`) with `up 100%`, `up 40%`, `drain` or `down`.
+| Environment key | Source |
+|---|---|
+| `RUSTFS_VOLUMES` | `rustfs_server_cluster_nodes`, else `rustfs_server_datadirs` |
+| `RUSTFS_ADDRESS` | `{{ rustfs_server_addr }}:{{ rustfs_server_port }}` |
+| `RUSTFS_ACCESS_KEY` / `RUSTFS_SECRET_KEY` | `rustfs_root_user` / `rustfs_root_password` |
+| `RUSTFS_CONSOLE_ENABLE` | `rustfs_console_enable` |
+| `RUSTFS_TLS_PATH` | `rustfs_tls_path` (only with TLS) |
+| `RUSTFS_STORAGE_CLASS_STANDARD` | `rustfs_storage_class_standard` (when set) |
+| `RUSTFS_ERASURE_SET_DRIVE_COUNT` | `rustfs_erasure_set_drive_count` (when non-empty) |
+| `RUSTFS_OVERRIDE_CPU_CORES` | `rustfs_override_cpu_cores` (when set) |
+| `RUSTFS_OVERRIDE_MEMORY_BYTES` | `rustfs_override_memory_bytes` (when set) |
+| `RUSTFS_TLS_RELOAD_ENABLE` | `rustfs_tls_reload` |
+| `RUSTFS_DRIVE_TIMEOUT_PROFILE` | `rustfs_drive_timeout_profile` |
+| `RUSTFS_DURABILITY_MODE` | `rustfs_durability_mode` (when set) |
+| tolerance keys | `rustfs_tolerance_env` combined with `rustfs_tolerance_env_override` (when `rustfs_tolerance_tolerant`) |
+| `RUSTFS_DRIVE_ACTIVE_CHECK_TIMEOUT_SECS` | `rustfs_drive_active_check_timeout_secs` (when set) |
+| `RUSTFS_SCANNER_SPEED` | `rustfs_scanner_speed` |
+| `RUSTFS_CHECK_UPDATE` | `rustfs_check_update` |
+| `RUSTFS_OBS_LOGGER_LEVEL` | `rustfs_log_level` |
+| `RUSTFS_OBS_LOG_MAX_TOTAL_SIZE_BYTES` | `rustfs_log_max_total_bytes` |
+| `RUSTFS_OBJECT_DATA_CACHE_ENABLE` | `rustfs_object_data_cache` |
+| `RUSTFS_RPC_SECRET` | sops value named by `rustfs_rpc_secret_sops_key` (when set) |
+| `RUSTFS_REGION` | `rustfs_site_region` (when set) |
+| extra lines | `rustfs_server_env_extra` |
 
-Enable with `rustfs_hostwatch: true`; options as a map in `rustfs_hostwatch_options` (names of `crfs-hostwatch.py --help` with underscores). In the lab it is a safety net: with the tolerance bundle, relaxed durability, early acknowledgement off and 8 worker threads it never fired and changed nothing measurable. 
-**Event log.** With `--event-log` (the role sets `~/.local/state/crfs/hostwatch-events.log`) every decision and every change of the RustFS unit is appended as one line: an ISO-8601 timestamp with time zone, then the message. Messages are the decisions (`WEDGE: ...`, `re-admit: ...`), failed commands or steps, and `unit: ...` lines carrying systemd's own view of the RustFS unit (InvocationID, ActiveState, Result, ExecMainStatus, NRestarts) plus the status JSON, so the exit reason survives a restart. The file is size-capped: at `--event-log-max` bytes (default 1,000,000) it is rotated to `hostwatch-events.log.1`, one generation kept. Per-cycle status lines are not persisted. Example of why a node was fenced and when it came back:
+TLS layout under `RUSTFS_TLS_PATH`: `rustfs_cert.pem`, `rustfs_key.pem`, `ca.crt`.
 
+## `crfs-hostwatch` options
+
+Installed by the `rustfs` role (`roles/rustfs/files/crfs-hostwatch.py`, Python standard library only). Any option
+can be passed through `rustfs_hostwatch_options`; `--gate` is used by the unit's `ExecStartPre`.
+
+| Option | Default | Purpose |
+|---|---|---|
+| `--host` | `127.0.0.1` | Address of the node's own S3/health listener |
+| `--port` | `9000` | Port of that listener |
+| `--data-dir` | none | Directory on the data filesystem for the disk probe |
+| `--fence-file` | none | Fence marker file |
+| `--status-file` | `/dev/null` | JSON status output |
+| `--kill-cmd` | none | Command that kills the node |
+| `--start-cmd` | none | Command that starts the node |
+| `--active-cmd` | none | Command whose exit status 0 means the node runs |
+| `--event-log` | none | Append decisions and unit changes to this file |
+| `--event-log-max` | `1000000` | Rotate the event log at this many bytes |
+| `--show-cmd` | none | Command that prints the systemd unit state for the event log |
+| `--interval` | `2.0` | Main loop interval, seconds |
+| `--tls-timeout` | `3.0` | TLS probe timeout, seconds |
+| `--disk-every` | `5.0` | Seconds between disk probes |
+| `--wedge-seconds` | `10.0` | Consecutive TLS-probe failure time that counts as wedged |
+| `--start-grace` | `60.0` | No wedge decision this long after a start |
+| `--min-fence` | `30.0` | Minimum fence time, seconds |
+| `--max-fence` | `600.0` | Maximum fence time, seconds |
+| `--flap-window` | `300.0` | A wedge within this time of re-admission doubles the fence time |
+| `--healthy-disk-s` | `2.0` | A disk probe faster than this is healthy |
+| `--healthy-probes` | `6` | Consecutive healthy disk probes before re-admission |
+| `--slow-disk-s` | `3.0` | Agent: above this the reported weight drops |
+| `--drain-disk-s` | `15.0` | Agent: above this the answer is `drain` |
+| `--agent-port` | `0` | HAProxy agent-check port; `0` disables it |
+| `--agent-bind` | `0.0.0.0` | Agent responder bind address |
+| `--status-every` | `30.0` | Seconds between status-file writes |
+| `--gate` | off | Exit 1 while fenced, 0 otherwise (start gate) |
+
+Agent answers are `up 100%`, `up 40%`, `drain` and `down`. The watcher kills a wedged node, keeps it fenced, and
+re-admits it after the configured healthy disk probes; the RustFS unit's `ExecStartPre` gate prevents
+`Restart=always` from restarting it into a saturated disk.
+
+## Helper scripts
+
+All scripts are standard Python 3 with no third-party packages. They load the SigV4 client from the `corbet.cpmd`
+collection installed next to this one (`../cpmd/roles/agent/files/crfs-agent.py`). `--env-file` files hold
+`S3_ACCESS_KEY=` and `S3_SECRET_KEY=` lines.
+
+### `scripts/s3check.py`
+
+| Option | Default | Purpose |
+|---|---|---|
+| `--ca` | required | CA certificate |
+| `--env-file` | required | Credentials file |
+| `--endpoint` | required, repeatable | S3 endpoint URL |
+| `--objects` | `100` | Number of objects |
+| `--size` | `4194304` | Object size in bytes |
+| `--max-bytes` | `1000000000` | Refuse a run whose traffic (2 x objects x size) would exceed this |
+| `--workers` | `4` | Parallel requests |
+| `--expect-drives` | `0` | Require this many online drives and no offline drive |
+| `--expect-parity` | `0` | Require this standard-SC parity |
+| `--health-path` | `/minio/health/ready` | Readiness path |
+
+It checks readiness, reads `/rustfs/admin/v3/info`, then PUTs, GETs from another endpoint with sha256
+verification, and deletes. It prints `S3CHECK-OK` or `S3CHECK-FAIL`.
+
+### `scripts/bucket.py`
+
+| Option | Default | Purpose |
+|---|---|---|
+| `--ca` | required | CA certificate |
+| `--env-file` | required | Credentials file |
+| `--endpoint` | required | S3 endpoint URL |
+| `--bucket` | required | Bucket name |
+| `--quota-bytes` | unset | Hard byte quota to set; omitted = do not change |
+| `--show` | off | Show the current quota and stats |
+
+Creates the bucket and, with `--quota-bytes`, sets a `HARD` quota through `/rustfs/admin/v3/set-bucket-quota`.
+
+### `scripts/iam.py`
+
+| Option | Default | Purpose |
+|---|---|---|
+| `--ca` | required | CA certificate |
+| `--env-file` | required | Cluster admin credentials |
+| `--user-env-file` | required | Application user credentials (`S3_ACCESS_KEY` = user name) |
+| `--endpoint` | required | S3 endpoint URL |
+| `--bucket` | required | Bucket |
+| `--quota-bytes` | unset | Hard bucket quota; `0` clears the quota |
+| `--policy` | `bucket-<bucket>` | Policy name |
+| `--no-verify` | off | Skip the verification steps |
+
+Steps: create bucket, optional quota, `add-user`, `add-canned-policy` (`s3:*` on the bucket and its objects),
+attach the policy, then verify as the user (own-bucket PUT/GET/DELETE, refusal of another bucket, bucket listing).
+It prints `IAM-OK` or `IAM-FAIL`.
+
+### `scripts/replace.py`
+
+Global options `--ca` (required) and `--env-file` (required); subcommands:
+
+| Subcommand | Options | Purpose |
+|---|---|---|
+| `preflight` | `--endpoint` (required, repeatable), `--target` (required), `--max-unavailable` (default `1`) | Check that the survivors are ready and few enough drives are out |
+| `status` | `--endpoint` (required, repeatable) | Print readiness, unavailable drives and `replacement-recovery` |
+| `heal` | `--endpoint` (required), `--pool` (default `0`), `--set` (default `0`) | Start an erasure-set heal from a survivor |
+| `wait` | `--endpoint` (required, repeatable), `--timeout` (default `600`), `--interval` (default `30`) | Wait until recovery finishes; prints `RECOVERED` or `NOT-RECOVERED-YET` |
+
+Exit status: `0` condition met, `1` not met, `2` usage.
+
+## Design notes
+
+- Everything runs as `systemd --user`; the unit files live under `~/.config/systemd/user` and all data under
+  `~/cold`. The unit assumes cgroup v1 on the host, where `MemoryMax` / `MemoryHigh` of a user unit are not
+  enforced, so it carries `OOMScoreAdjust=300` instead. Directories are created `0700`.
+- The RustFS unit is `Type=notify`, `Restart=always`, `RestartSec=10`, `TimeoutStopSec=30`. A distributed node
+  reports ready only after quorum, so `start.yml` starts without blocking and `ready.yml` waits afterwards.
+- Readiness uses `/minio/health/ready`; `/health` answers 200 before the object layer is ready.
+- The `cluster.yml` rolling restart restarts one node, waits for its readiness, then waits until no node lists
+  unavailable drives (`drain.yml`) before touching the next one.
+- With `rustfs_binary_in_ram`, the unit copies the binary from disk to the private tmpfs at every start and
+  verifies it against `rustfs_binary_sha256`; a mismatch fails the start.
+
+## Integration with `corbet.cpmd`
+
+`galaxy.yml` declares a dependency on `corbet.cpmd >= 0.1.0`. The code uses it in four places:
+
+- `roles/rustfs/tasks/tls.yml` includes `corbet.cpmd.tls` to issue the per-node leaf.
+- Both roles read secrets through the `corbet.cpmd.sops` lookup filter.
+- `roles/quotawatch/tasks/main.yml` includes `corbet.cpmd.agent`.
+- `playbooks/replace.yml` imports `corbet.cpmd.bootstrap` for the new account.
+
+No other sibling collection is referenced by this repository's code. `tools/set-namespace <new>` rewrites the
+fully qualified names of the collections listed in the script and the namespace in `galaxy.yml`.
+
+## Build and test
+
+The collection metadata is in `galaxy.yml` (namespace `corbet`, name `crfs`, version `0.1.0`,
+`requires_ansible >= 2.16.0` in `meta/runtime.yml`). Build and install with the standard commands:
+
+```sh
+ansible-galaxy collection build
+ansible-galaxy collection install git+https://git.corbet.ch/corbet-infra/crfs.git
 ```
-2026-10-25T08:54:09+0200 WEDGE: TLS probe failing for 41 s (disk probe 3.0 s): fencing for at least 30 s
-...
-2026-10-25T08:55:16+0200 re-admit: disk probes fast (333 ms), starting the node
-```
 
-Read it as: the node's TLS endpoint did not answer for 41 s while a disk probe took 3 s, so the watcher fenced the node; about 70 s later it was started again once the disk probes were fast again.
+Tests are standalone scripts (there is no CI configuration in the repository):
 
-Tests: `tests/fixture/test-hostwatch.py` (state machine) and the env-file render test.
+| Test | Command | What it checks |
+|---|---|---|
+| `tests/fixture/test-envfile.py` | `python3 tests/fixture/test-envfile.py` | Renders `rustfs.env.j2` with plain Jinja2: the tolerance bundle is off by default, renders when enabled, overrides win, the durability mode is separate, and the start gate / watchdog unit options appear as expected. Needs `jinja2` and `PyYAML`. |
+| `tests/fixture/test-hostwatch.py` | `python3 tests/fixture/test-hostwatch.py` | Drives the watchdog state machine against a fake node: wedge detection, fence file, start gate, re-admission and fence-time doubling. Standard library only. |
 
-## Limits and known issues
-
-* RustFS is young software (1.0.0 is from September 2026) and this deployment is far outside its documented envelope
-  (1.25 GiB RAM, ext4, directory as drive, shared HDD). Everything here was tested at small scale; re-test before bumping the pin.
-* A provider quota error is not understood by RustFS (see above); the bucket quota is the guard, not a replacement for watching `quotawatch`.
-* The agent and the playbooks assume Debian 12 userland (python3.11, systemd --user, `ss`, `screen`) and x86_64.
-* Connections use the SSH password only for the bootstrap (cpmd); its `harden` role installs one key, see the cpmd README for `harden_ssh_from`.
-* Metrics are OTLP push only (no scrape endpoint); the roles do not set up a collector. Poll the health JSON instead.
-* The scripts load the box agent (its SigV4 client) from the cpmd collection installed next to this one.
-* The collection ships no mc / rc client; `scripts/s3check.py`, `scripts/bucket.py` and `scripts/iam.py` are stdlib SigV4 clients good enough for checks, quotas and application users.
-* On a saturated host every process of the account is slow, not only RustFS (SSH logins and Ansible tasks take minutes); a restart of such a node can take up to ten minutes to become ready.
-* Scanner and heal have open upstream issues (single-object auto-heal concurrency, scanner recovery after a peer restart): check
-  scanner status after each roll.
-
-* Changing the namespace of the three collections: `tools/set-namespace <new>`.
-
-## Tests
-
-* `tests/fixture/test-envfile.py` - renders the RustFS env file template with plain jinja2 and checks the tolerance bundle, its overrides and the durability switch.
-* `tests/fixture/test-hostwatch.py` - the wedge watchdog state machine.
-* `tools/leak-scan.sh [patterns]` - run before every push of this public repository.
+`tools/leak-scan.sh [PATTERNS_FILE]` is a pre-push check for private material. The built-in checks refuse
+private-key blocks, age/sops material and, when `gitleaks` is installed, gitleaks findings; an optional patterns
+file lists extra identifiers to reject.
 
 ## License
 
